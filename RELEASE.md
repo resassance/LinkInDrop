@@ -1,28 +1,13 @@
-# LinkInDrop 1.0.0
+# LinkInDrop 1.0.1
 
-Первый полноценный выпуск LinkInDrop для Android, Windows и Linux.
+Устройства, уже привязанные по локальной сети, теперь автоматически обмениваются маршрутами через общий ретранслятор. Пока устройства ещё видят друг друга, укажите на обоих один адрес ретранслятора и дождитесь подключения. После смены сети можно открыть общие папки домашнего устройства и скачать нужные файлы. Локальные QR-коды работают после отключения ретранслятора.
 
-## Что изменилось
+Для доступа через интернет нужен собственный ретранслятор. [Настройка ретранслятора](https://github.com/resassance/LinkInDrop/blob/v1.0.1/relay_server/README.md).
 
-- Галерея сохраняет позицию прокрутки и выбранные фото. Выбор снимка и открытие списка альбомов больше не сбрасывают окно наверх.
-- «Недавние» показывают сначала новые фото и видео.
-- Фотобэкап сохраняет исходные имена и подпапки: выбранная `DCIM` копируется как `DCIM/Camera/…`, `DCIM/Screenshots/…` и далее по дереву. Одинаковые фото в разных подпапках остаются на своих местах.
-- Обновлён интерфейс ПК и Android: единые кнопки и отступы, заметные основные действия, подсказки и настройки без раскрывающихся секций.
-- На Android доступна панель вложений с галереей, альбомами, выбором файлов и папок и предпросмотром перед отправкой.
-- Редактор текста и мгновенная отправка буфера вынесены на экран передачи. Папку сохранения можно менять в разделе «Полученные».
-- Добавлены миниатюры последних передач и обновлён значок приложения.
-- Английская и русская документация находятся в отдельных README со ссылками для переключения языка.
-
-## Установка
-
-**Android:** установите APK поверх текущего LinkInDrop без удаления приложения. Настройки и привязанные устройства сохранятся.
-
-**Windows x64:** распакуйте ZIP целиком и запустите `LinkInDrop.exe`. **Linux x64:** распакуйте TAR.GZ и запустите `LinkInDrop/LinkInDrop`.
-
-Прежние фотобэкапы остаются на своих местах. При следующем копировании фото также появятся в исходном дереве папок; существующие файлы не удаляются.
+**Android:** установите APK поверх предыдущей версии. **Windows x64 и Linux x64:** распакуйте архив целиком и запустите LinkInDrop.
 
 ---
 
-First full release for Android, Windows and Linux. The gallery keeps its scroll position and selected album, recent media appears newest first, and photo backups retain their original names and folder tree. Includes the refreshed interface, Android attachment gallery, media previews, separate text and clipboard actions, and linked English/Russian READMEs.
+Previously paired devices now exchange routes after you configure the same self-hosted relay on both devices. Configure it while the devices can still reach each other. You can then browse and download shared files from another network. Local pairing codes remain valid after disabling the relay.
 
-Install the Android APK over your existing LinkInDrop. On Windows, extract the full ZIP and run `LinkInDrop.exe`; on Linux, extract the TAR.GZ and run `LinkInDrop/LinkInDrop`. Existing photo backups stay in place; the next backup also creates copies in the original folder tree.
+[Relay setup](https://github.com/resassance/LinkInDrop/blob/v1.0.1/relay_server/README.md).

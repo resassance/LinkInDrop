@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1
+
+- Let already paired devices exchange relay routes after configuring the same self-hosted relay.
+- Keep local pairing codes valid after the relay is disabled.
+
 ## 1.0.0
 
 - Keep the Android gallery scroll position and selected album while choosing photos.

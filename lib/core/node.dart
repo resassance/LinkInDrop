@@ -26,6 +26,9 @@ class BridgeNode {
     required this.onChanged, this.preferredPort = 45831,
     this.discoveryEnabled = true, this.folderProvider}) : _directory = directory;
 
+  static const _relayUrlHeader = 'X-LinkInDrop-Relay-Url';
+  static const _relayRoomHeader = 'X-LinkInDrop-Relay-Room';
+
   Directory _directory;
   Directory get directory => _directory;
   String name;
@@ -176,17 +179,47 @@ class BridgeNode {
     if (address != null && !validRelayUrl(address)) throw FormatException(localizeMessage("Нужен адрес wss:// сервера"));
     await relayHost?.close();
     relayHost = null;
-    relayUrl = address;
-    final file = File(p.join(directory.path, 'relay-room'));
-    if (relayRoom == null) {
+    if (address != null && relayRoom == null) {
+      final file = File(p.join(directory.path, 'relay-room'));
       relayRoom = await file.exists() ? (await file.readAsString()).trim() : randomToken();
       await file.writeAsString(relayRoom!, flush: true);
     }
+    relayUrl = address;
     if (address != null) {
       relayHost = RelayHost(url: address, room: relayRoom!, localPort: port, changed: onChanged);
       await relayHost!.start();
     }
     onChanged();
+  }
+
+  Map<String, String> get _relayAdvertisement => {
+    'relayUrl': relayUrl == null ? '' : Uri.parse(relayUrl!).toString(),
+    'relayRoom': relayUrl == null ? '' : relayRoom!,
+  };
+
+  bool _matchesConfiguredRelay(String address) {
+    final local = relayUrl;
+    if (local == null || !validRelayUrl(address)) return false;
+    final configured = Uri.parse(local);
+    final offered = Uri.parse(address);
+    final defaultPort = configured.scheme == 'wss' ? 443 : 80;
+    return offered.scheme == configured.scheme && offered.host == configured.host &&
+        (offered.hasPort ? offered.port : defaultPort) ==
+          (configured.hasPort ? configured.port : defaultPort);
+  }
+
+  bool _updatePeerRelay(Peer peer, Object? offeredAddress, Object? offeredRoom) {
+    final (address, room) = switch ((offeredAddress, offeredRoom)) {
+      ('', '') => (null, null),
+      (final String address, final String room)
+          when _matchesConfiguredRelay(address) && RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(room) =>
+        (address, room),
+      _ => (peer.relayUrl, peer.relayRoom),
+    };
+    if (peer.relayUrl == address && peer.relayRoom == room) return false;
+    peer.relayUrl = address;
+    peer.relayRoom = room;
+    return true;
   }
 
   PairInvite invite(String host) {
@@ -197,7 +230,8 @@ class BridgeNode {
     }
     return PairInvite(id: identity.id, name: name, host: host, port: port,
       fingerprint: identity.fingerprint, secret: _inviteSecret!, expiresAt: _inviteExpiry!,
-      hosts: _localAddresses.take(8).toList(), relayUrl: relayUrl, relayRoom: relayRoom);
+      hosts: _localAddresses.take(8).toList(), relayUrl: relayUrl,
+      relayRoom: relayUrl == null ? null : relayRoom);
   }
 
   void cancelInvite() {
@@ -255,7 +289,14 @@ class BridgeNode {
           Uri(scheme: 'https', host: host, port: port, path: endpoint, queryParameters: query));
         request.followRedirects = false;
         request.headers.set('X-LinkInDrop-Id', identity.id);
-        if (token != null) request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+        if (token != null) {
+          request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+          if (endpoint == '/ping') {
+            final relay = _relayAdvertisement;
+            request.headers.set(_relayUrlHeader, relay['relayUrl']!);
+            request.headers.set(_relayRoomHeader, relay['relayRoom']!);
+          }
+        }
         if (body != null) {
           request.headers.contentType = ContentType.json;
           request.add(utf8.encode(jsonEncode(body)));
@@ -346,14 +387,14 @@ class BridgeNode {
   Future<void> _completePair(PairInvite invite) async {
     final localToken = randomToken();
     final response = await _jsonRequest(host: invite.host == '@relay' ? '127.0.0.1' : invite.host, port: invite.port,
-      relay: invite.host == '@relay', relayAddress: invite.relayUrl, room: invite.relayRoom,
+      direct: invite.host != '@relay', relay: invite.host == '@relay', relayAddress: invite.relayUrl, room: invite.relayRoom,
       fingerprint: invite.fingerprint, endpoint: '/pair',
       timeout: const Duration(minutes: 2), body: {
         'v': protocolVersion, 'secret': invite.secret, 'id': identity.id,
         'name': name, 'port': port, 'fingerprint': identity.fingerprint,
         'token': localToken,
         'hosts': _localAddresses,
-        if (relayUrl != null) 'relayUrl': relayUrl, if (relayRoom != null) 'relayRoom': relayRoom,
+        if (relayUrl != null) ..._relayAdvertisement,
       });
     if (response['id'] != invite.id || response['token'] is! String ||
         !RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(response['token'] as String)) {
@@ -411,7 +452,7 @@ class BridgeNode {
             fingerprint: peer.fingerprint, endpoint: '/ping', token: peer.outgoingToken,
             timeout: Duration(seconds: route.$1 == '@relay' ? 12 : 4));
           if (result['id'] != peer.id) throw const FormatException('Device identity mismatch');
-          return (route, connectionHosts(result['hosts']), watch.elapsedMilliseconds);
+          return (route, result, watch.elapsedMilliseconds);
         }));
         if (peers[peer.id] != peer || !running) throw StateError(localizeMessage("Устройство отключено"));
         peer.latencyMs = route.$3;
@@ -419,11 +460,13 @@ class BridgeNode {
         peer.activeRelay = route.$1.$1 == '@relay';
         peer.activeHost = peer.activeRelay ? '127.0.0.1' : route.$1.$1;
         peer.activePort = route.$1.$2;
-        final hosts = route.$2;
+        var changed = _updatePeerRelay(peer, route.$2['relayUrl'], route.$2['relayRoom']);
+        final hosts = connectionHosts(route.$2['hosts']);
         if (hosts.isNotEmpty && jsonEncode(hosts) != jsonEncode(peer.additionalHosts)) {
           peer.additionalHosts = hosts;
-          await savePeers();
+          changed = true;
         }
+        if (changed) await savePeers();
         return;
       } on SocketException {
         if (round == 1) rethrow;
@@ -947,7 +990,14 @@ class BridgeNode {
       }
       switch ((request.method, request.uri.path)) {
         case ('GET', '/ping'):
-          _respond(request, 200, {'v': protocolVersion, 'id': identity.id, 'hosts': _localAddresses, 'features': ['blocks', 'search', 'preview', 'relay']});
+          if (_updatePeerRelay(peer, request.headers.value(_relayUrlHeader),
+              request.headers.value(_relayRoomHeader))) {
+            await savePeers();
+          }
+          _respond(request, 200, {
+            'v': protocolVersion, 'id': identity.id, 'hosts': _localAddresses,
+            'features': ['blocks', 'search', 'preview', 'relay'], ..._relayAdvertisement,
+          });
         case ('POST', '/clipboard'):
           if (!clipboardReceivingEnabled || !peer.clipboardEnabled) {
             _respond(request, 403, {'error': 'Clipboard disabled'});
@@ -1037,7 +1087,8 @@ class BridgeNode {
       await savePeers();
       cancelInvite();
       _pairAttempts.remove(remote);
-      _respond(request, 200, {'id': identity.id, 'token': token, 'hosts': _localAddresses, 'relayUrl': relayUrl, 'relayRoom': relayRoom});
+      _respond(request, 200, {'id': identity.id, 'token': token, 'hosts': _localAddresses,
+        'relayUrl': relayUrl, 'relayRoom': relayUrl == null ? null : relayRoom});
       onActivity(Activity(localizeMessage("Устройство подключено"), peer.name));
     } finally {
       _pairing = false;
@@ -1293,7 +1344,7 @@ class BridgeNode {
     if (port < 1 || port > 65535) return;
     try {
       final result = await _jsonRequest(host: host, port: port, fingerprint: peer.fingerprint,
-        endpoint: '/ping', token: peer.outgoingToken);
+        endpoint: '/ping', token: peer.outgoingToken, direct: true);
       if (result['id'] != peer.id || !peers.containsKey(peer.id)) return;
       peer.host = host;
       peer.port = port;

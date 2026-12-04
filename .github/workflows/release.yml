@@ -8,7 +8,6 @@ on:
       tag:
         description: Existing release tag
         required: true
-        default: v0.3.0-alpha.4
 permissions:
   actions: read
   contents: write
@@ -34,7 +33,7 @@ jobs:
             }
             const releases = await github.paginate(github.rest.repos.listReleases, {owner, repo, per_page: 100});
             const release = releases.find(item => item.tag_name === tag);
-            if (!release || !release.prerelease || !release.draft) throw new Error('Expected a draft alpha release');
+            if (!release || !release.draft) throw new Error('Expected a draft release');
             core.setOutput('release_id', release.id);
             const {data: ref} = await github.rest.git.getRef({owner, repo, ref: `tags/${tag}`});
             let target = ref.object;

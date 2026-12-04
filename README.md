@@ -19,7 +19,7 @@
 
 LinkInDrop connects Android, Windows and Linux devices for file transfers and a shared clipboard. Pair once, select a recipient, review your files and send. Connect over your local network, a private VPN linking your devices, or an optional self-hosted relay for remote access.
 
-**Version 1.0.0.** Install the current version on each device. You can update an existing LinkInDrop installation without removing it; saved settings and paired devices are kept. Both devices must be running for transfers and remote browsing.
+**Version 1.0.1.** Install the current version on each device. You can update an existing LinkInDrop installation without removing it; saved settings and paired devices are kept. Both devices must be running for transfers and remote browsing.
 
 ## Contents
 
@@ -78,6 +78,8 @@ Backups made by earlier versions remain in their existing folders. The next back
 ## Remote access and VPN
 
 For internet access, configure the same self-hosted relay on your devices, or connect them through a private network such as Tailscale and set the remote address. See [relay deployment](relay_server/README.md). LinkInDrop does not include a hosted relay service.
+
+For already paired devices, open **Set up access without VPN** on each device and set the same `wss://…` address. Once both devices connect to the relay, keep them reachable to each other for a few seconds so they can exchange routes. If the devices are already on separate networks and cannot connect, configure the relay, share a fresh pairing code, and approve pairing.
 
 **NekoBox on Android:** allow LAN bypass or exclude `dev.resassance.linkindrop` from VPN app routing. Optional direct Wi-Fi mode binds all LinkInDrop traffic to physical Wi-Fi/Ethernet while available, then returns to the system route. Other apps' routing stays unchanged. Android VPN lockdown or a VPN that forbids bypass can still block connections.
 
