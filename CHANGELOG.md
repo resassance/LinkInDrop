@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.2
+
+- Add a per-user Windows installer and a Linux AppImage alongside the existing archives.
+- Offer updates at startup and in Settings. Install verified desktop releases after current transfers finish.
+- Download Android updates from GitHub and hand verified APKs to the system installer.
+- Keep outgoing transfer history across restarts and recover completed transfers still present in older queues.
+
 ## 1.0.1
 
 - Let already paired devices exchange relay routes after configuring the same self-hosted relay.

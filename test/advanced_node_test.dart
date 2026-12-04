@@ -45,6 +45,7 @@ void main() {
       expect(await File(accepted.path!).readAsBytes(), bytes);
       final uploadId = randomToken(16);
       Future<SharedRead> open(int offset, int? length) async {
+        if (length != null) expect(source.hasActiveTransfers, isTrue);
         final stat = await file.stat();
         final end = length == null ? stat.size : (offset + length < stat.size ? offset + length : stat.size);
         return SharedRead(stat.size, file.openRead(offset, end), () async {}, version: contentVersion(stat.size, stat.modified));
@@ -54,6 +55,7 @@ void main() {
       await receiver.uploadSource(peer, uploadId, 'large.bin', open);
       final uploaded = activities.lastWhere((a) => a.path != null);
       expect(await File(uploaded.path!).readAsBytes(), bytes);
+      expect(source.hasActiveTransfers, isFalse);
     } finally { await receiver.stop(); await source.stop(); await root.delete(recursive: true); }
   }, timeout: const Timeout(Duration(minutes: 3)));
 

@@ -43,6 +43,8 @@ class BridgeNode {
   final Map<String, Map<String, dynamic>> nearby = {};
   final Set<String> _receivedIds = {};
   final Set<String> _activeTransfers = {};
+  final Map<String, DateTime> _incomingUploads = {};
+  int _incomingUploadRequests = 0;
   final Map<String, DateTime> _pairAttempts = {};
   List<String> _localAddresses = [];
   final Map<String, Future<void>> _routeChecks = {};
@@ -72,6 +74,7 @@ class BridgeNode {
   bool _checking = false;
   bool _stopping = false;
   bool receivingEnabled = true;
+  bool acceptingRequests = true;
   bool clipboardReceivingEnabled = true;
   double? transferProgress;
   String? transferName;
@@ -139,7 +142,15 @@ class BridgeNode {
     });
   }
 
-  bool get hasActiveTransfers => transferName != null || _activeTransfers.isNotEmpty || _downloads > 0;
+  bool get hasActiveTransfers => transferName != null || _activeTransfers.isNotEmpty ||
+      _downloads > 0 || _incomingUploadRequests > 0 ||
+      _incomingUploads.values.any((deadline) => deadline.isAfter(DateTime.now()));
+
+  void _keepIncomingUpload(String peerId, String id) {
+    final now = DateTime.now();
+    _incomingUploads.removeWhere((_, deadline) => !deadline.isAfter(now));
+    _incomingUploads[received.key(peerId, id)] = now.add(const Duration(minutes: 1));
+  }
   Future<void> _networkChanges = Future.value();
 
   List<String> preferredAddresses = [];
@@ -946,7 +957,12 @@ class BridgeNode {
   }
 
   Future<void> _handle(HttpRequest request) async {
+    var incomingUpload = false;
     try {
+      if (!acceptingRequests) {
+        _respond(request, 503, {'error': 'Application is restarting'});
+        return;
+      }
       if (request.uri.path == '/pair' && request.method == 'POST') {
         await _acceptPair(request);
         return;
@@ -971,6 +987,8 @@ class BridgeNode {
         return;
       }
       if (request.method == 'POST' && request.uri.path.startsWith('/uploads')) {
+        incomingUpload = true;
+        _incomingUploadRequests++;
         await _acceptUpload(request, peer);
         return;
       }
@@ -1040,6 +1058,7 @@ class BridgeNode {
       try {
         await request.response.close();
       } catch (_) {}
+      if (incomingUpload) _incomingUploadRequests--;
       onChanged();
     }
   }
@@ -1169,12 +1188,16 @@ class BridgeNode {
     } else if (parts.length == 1 && parts[0] == 'uploads') {
       final body = jsonDecode(utf8.decode(await _readBounded(request, 16384))) as Map<String, dynamic>;
       result = await uploads.start(peer.id, body);
-      if (result['done'] != true) await requireSpace(inbox.path, (body['size'] as int) * 2 - (result['offset'] as int));
+      if (result['done'] != true) {
+        await requireSpace(inbox.path, (body['size'] as int) * 2 - (result['offset'] as int));
+        _keepIncomingUpload(peer.id, body['id'] as String);
+      }
     } else if (parts.length == 3 && parts[2] == 'block') {
       final offset = int.tryParse(request.uri.queryParameters['offset'] ?? '');
       if (offset == null) throw const FormatException('Missing offset');
       result = await uploads.block(peer.id, parts[1], offset, await _readBounded(request, transferBlockBytes),
         request.headers.value('X-LinkInDrop-SHA256') ?? '');
+      _keepIncomingUpload(peer.id, parts[1]);
     } else if (parts.length == 3 && parts[2] == 'complete') {
       await _readBounded(request, 8192);
       result = await uploads.complete(peer.id, parts[1]);
@@ -1189,9 +1212,11 @@ class BridgeNode {
       }
       result['receipt'] = token;
       result['skipped'] = receipt['skipped'];
+      _incomingUploads.remove(token);
     } else if (parts.length == 3 && parts[2] == 'cancel') {
       await _readBounded(request, 8192);
       await uploads.cancel(peer.id, parts[1]);
+      _incomingUploads.remove(received.key(peer.id, parts[1]));
       result = {'ok': true};
     } else { _respond(request, 404, {'error': 'Not found'}); return; }
     _respond(request, 200, result);

@@ -3,6 +3,7 @@ import runpy
 import shutil
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 
@@ -42,10 +43,24 @@ class BootstrapTest(unittest.TestCase):
             self.assertTrue((root / 'android/app/src/main/res/drawable/tile_icon.png').exists())
             self.assertTrue((root / 'android/app/src/main/res/mipmap-anydpi-v33/ic_launcher.xml').exists())
             self.assertTrue((root / 'android/app/src/main/kotlin/dev/resassance/linkindrop/NativeStrings.kt').exists())
+            self.assertTrue((root / 'android/app/src/main/kotlin/dev/resassance/linkindrop/AndroidUpdate.kt').exists())
             manifest = (root / 'android/app/src/main/AndroidManifest.xml').read_text()
             self.assertIn('android:label="LinkInDrop"', manifest)
             self.assertIn('dev.resassance.linkindrop.received', manifest)
             self.assertIn('linkindropRelease', (root / 'android/app/build.gradle.kts').read_text())
+
+    def test_update_apks_use_a_private_provider_with_temporary_grants(self):
+        project = pathlib.Path(__file__).resolve().parent.parent
+        manifest = ET.parse(project / 'platform_assets/android/AndroidManifest.xml').getroot()
+        android = '{http://schemas.android.com/apk/res/android}'
+        providers = [provider for provider in manifest.findall('application/provider')
+                     if provider.get(f'{android}name') == '.UpdatePackageProvider']
+        self.assertEqual(len(providers), 1)
+        self.assertEqual(providers[0].get(f'{android}authorities'), '${applicationId}.updates')
+        self.assertEqual(providers[0].get(f'{android}exported'), 'false')
+        self.assertEqual(providers[0].get(f'{android}grantUriPermissions'), 'true')
+        permissions = {node.get(f'{android}name') for node in manifest.findall('uses-permission')}
+        self.assertIn('android.permission.REQUEST_INSTALL_PACKAGES', permissions)
 
 
 if __name__ == '__main__':

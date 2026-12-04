@@ -8,6 +8,7 @@ import 'package:tray_manager/tray_manager.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../l10n/messages.dart';
+import 'linux_update.dart';
 
 class DesktopShell with TrayListener, WindowListener {
   DesktopShell({required this.directory, required this.hideOnClose, required this.shutdown});
@@ -22,8 +23,20 @@ class DesktopShell with TrayListener, WindowListener {
     if (!Platform.isWindows && !Platform.isLinux) return;
     await windowManager.ensureInitialized();
     windowManager.addListener(this);
-    launchAtStartup.setup(appName: 'LinkInDrop', appPath: Platform.resolvedExecutable);
+    final image = runningAppImagePath;
+    final command = image == null ? null :
+      appImageDesktopExec(image, extractAndRun: appImageUsesExtraction);
+    launchAtStartup.setup(appName: 'LinkInDrop', appPath: command ?? Platform.resolvedExecutable);
     startupEnabled = await launchAtStartup.isEnabled();
+    final home = Platform.environment['HOME'];
+    if (startupEnabled && command != null && home != null) {
+      try {
+        final entry = File(p.join(home, '.config', 'autostart', 'LinkInDrop.desktop'));
+        startupEnabled = await migrateAppImageAutostart(entry, command);
+      } on FileSystemException {
+        startupEnabled = await launchAtStartup.isEnabled();
+      }
+    }
     try {
       final extension = Platform.isWindows ? 'ico' : 'png';
       final bytes = await rootBundle.load('assets/icons/tray.$extension');

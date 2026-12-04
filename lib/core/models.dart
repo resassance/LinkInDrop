@@ -295,6 +295,8 @@ class ClipboardPayload {
 class Activity {
   Activity(this.title, this.detail, {this.path, this.thumbnailPath, this.name, this.kind, this.error = false})
       : time = DateTime.now();
+  Activity.outgoing(this.title, this.detail, {required this.name, this.thumbnailPath, this.time})
+      : path = null, kind = 'upload', error = false;
   final String title;
   final String detail;
   final String? path;
@@ -302,6 +304,6 @@ class Activity {
   final String? thumbnailPath;
   final String? name;
   final String? kind;
-  final DateTime time;
+  final DateTime? time;
 }
 

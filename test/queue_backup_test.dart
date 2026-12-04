@@ -8,6 +8,28 @@ import 'package:linkindrop/core/shared_folders.dart';
 import 'package:linkindrop/core/transfer_queue.dart';
 
 void main() {
+  test('dispatch pause holds new transfers until it is lifted', () async {
+    final root = await Directory.systemTemp.createTemp('linkindrop-queue-dispatch-');
+    final completed = Completer<void>();
+    final queue = TransferQueue(directory: root,
+      execute: (_, __) async {},
+      completed: (_) async => completed.complete(),
+      discard: (_) async {}, interrupt: () {});
+    try {
+      queue.setDispatchPaused(true);
+      final job = TransferJob(id: randomToken(16), peerId: 'peer',
+        kind: 'upload', name: 'file.txt', source: '/file.txt');
+      await queue.addAll([job]);
+      expect(queue.active, isNull);
+      expect(job.state, 'waiting');
+      queue.setDispatchPaused(false);
+      await completed.future;
+    } finally {
+      await queue.close();
+      await root.delete(recursive: true);
+    }
+  });
+
   test('queue pause is durable and can resume after application restart', () async {
     final root = await Directory.systemTemp.createTemp('linkindrop-queue-');
     final blocked = Completer<void>();

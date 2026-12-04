@@ -8,9 +8,10 @@ import 'design_system.dart';
 import 'receive_destination.dart';
 
 class ReliabilityPanel extends StatefulWidget {
-  const ReliabilityPanel({super.key, required this.controller, required this.openFolder});
+  const ReliabilityPanel({super.key, required this.controller, required this.openFolder, required this.onCheckUpdates});
   final BridgeController controller;
   final Future<void> Function(Peer, SharedFile) openFolder;
+  final VoidCallback? onCheckUpdates;
   @override
   State<ReliabilityPanel> createState() => _ReliabilityPanelState();
 }
@@ -102,11 +103,7 @@ class _ReliabilityPanelState extends State<ReliabilityPanel> {
         onPressed: () => c.toggleFavorite(favorite['peer'] as String, SharedFile.fromJson((favorite['entry'] as Map).cast<String, dynamic>())))),
     Divider(height: 32),
     Text('LinkInDrop $appVersion'),
-    if (c.updateMessage != null) Text(c.updateMessage!),
-    Wrap(spacing: 8, children: [
-      TextButton.icon(onPressed: c.busy ? null : () => c.run(c.checkUpdates), icon: Icon(Icons.system_update), label: Text(tr(context, "Проверить обновления"))),
-      if (c.newerRelease != null) TextButton(onPressed: () => c.run(() => openRelease(c.newerRelease!['url']!)), child: Text(tr(context, "Открыть страницу обновления"))),
-    ]),
+    TextButton.icon(onPressed: c.busy ? null : widget.onCheckUpdates, icon: Icon(Icons.system_update), label: Text(tr(context, "Проверить обновления"))),
   ]);
 }
 

@@ -19,11 +19,11 @@ import 'transfer_queue.dart';
 import 'photo_backup.dart';
 import 'desktop_shell.dart';
 import 'access_rules.dart';
-import 'release_info.dart';
 import 'receive_storage.dart';
 import 'send_selection.dart';
 import 'media_library.dart';
 import 'file_preview.dart';
+import 'outgoing_history.dart';
 
 class BridgeController extends ChangeNotifier {
   BridgeController({ClipboardAdapter? clipboard}) : clipboard = clipboard ?? ClipboardAdapter() {
@@ -54,8 +54,6 @@ class BridgeController extends ChangeNotifier {
   Map<String, dynamic> backgroundStatus = {};
   final List<String> recentPeers = [];
   final List<Map<String, dynamic>> favorites = [];
-  Map<String, String>? newerRelease;
-  String? updateMessage;
   Directory? directory;
   bool loading = true;
   bool busy = false;
@@ -75,6 +73,7 @@ class BridgeController extends ChangeNotifier {
   Future<void> _clipboardQueue = Future.value();
   Future<bool> Function(String)? pairingApproval;
   Future<void> _settingsSaving = Future.value();
+  late OutgoingHistory _outgoingHistory;
   bool get isAndroid => Platform.isAndroid;
   List<Peer> get peers => node?.peers.values.toList() ?? [];
   int get onlineCount => peers.where((p) => p.online).length;
@@ -98,7 +97,7 @@ class BridgeController extends ChangeNotifier {
   void record(Activity activity) {
     if (activity.kind == 'upload' && queue?.active != null) return;
     activities.insert(0, activity);
-    if (activities.length > 40) activities.removeLast();
+    if (activities.length > OutgoingHistory.limit) activities.removeLast();
     notifyListeners();
   }
 
@@ -160,8 +159,6 @@ class BridgeController extends ChangeNotifier {
         available: (id) => node?.peers[id]?.online == true, changed: notifyListeners,
         verifyCopy: (id, receipt, digest) => node!.verifyReceipt(node!.peers[id]!, receipt, digest));
       await backup!.load(queue!.jobs);
-      await queue!.setBackupEnabled(backup!.enabled);
-      queue!.start();
       if (Platform.isWindows || Platform.isLinux) {
         desktop = DesktopShell(directory: directory!, hideOnClose: () => closeToTray, shutdown: shutdown);
         try { await desktop!.start(); await desktop!.refreshLabels(languagePreference); } catch (error) { record(Activity(localizeMessage("Фоновый режим недоступен"), '$error', error: true)); }
@@ -179,6 +176,12 @@ class BridgeController extends ChangeNotifier {
       for (final file in received.take(activities.length >= 20 ? 0 : 20 - activities.length)) {
         activities.add(Activity(localizeMessage("Файл получен"), p.basename(file.path).replaceFirst(RegExp(r'^[A-Za-z0-9_-]{11}_'), ''), path: file.path));
       }
+      _outgoingHistory = OutgoingHistory(directory!);
+      await _outgoingHistory.load(queue!.jobs.reversed, _peerName);
+      final availableHistory = OutgoingHistory.limit - activities.length;
+      if (availableHistory > 0) activities.insertAll(0, _outgoingHistory.activities.take(availableHistory));
+      await queue!.setBackupEnabled(backup!.enabled);
+      queue!.start();
       node!.clipboardReceivingEnabled = receiveClipboard;
       node!.receivingEnabled = receiveFiles;
       node!.fileSharingEnabled = shareFiles;
@@ -409,8 +412,21 @@ class BridgeController extends ChangeNotifier {
     await enqueuePaths(peer, [path], names: name == null ? null : {path: name});
   }
 
+  String _peerName(String id) => node?.peers[id]?.name ?? id;
+
   Future<void> _rememberTransfer(TransferJob job) async {
-    if (job.kind != 'upload' && job.kind != 'backup') return;
+    if (!OutgoingHistory.includes(job)) return;
+    final time = DateTime.now();
+    final peerName = _peerName(job.peerId);
+    final thumbnail = await _outgoingThumbnail(job);
+    final saved = await _outgoingHistory.remember(job, peerName, time, thumbnail);
+    activities.remove(saved.previous);
+    activities.insert(0, saved.current);
+    if (activities.length > OutgoingHistory.limit) activities.removeLast();
+    notifyListeners();
+  }
+
+  Future<String?> _outgoingThumbnail(TransferJob job) async {
     String? thumbnail;
     if (job.source != null) {
       try {
@@ -427,21 +443,16 @@ class BridgeController extends ChangeNotifier {
           await target.writeAsBytes(bytes);
           thumbnail = target.path;
           final files = await folder.list().where((file) => file is File).cast<File>().toList();
-          if (files.length > 40) {
+          if (files.length > OutgoingHistory.limit) {
             files.sort((a, b) => a.lastModifiedSync().compareTo(b.lastModifiedSync()));
-            for (final file in files.take(files.length - 40)) { await file.delete(); }
+            for (final file in files.take(files.length - OutgoingHistory.limit)) { await file.delete(); }
           }
         }
       } catch (_) {}
     }
     if (thumbnail == null && job.source != null && !p.isWithin(p.join(directory!.path, 'shared'), job.source!) &&
         RegExp(r'\.(png|jpe?g|webp|gif|heic|heif)$', caseSensitive: false).hasMatch(job.name)) thumbnail = job.source;
-    final activity = Activity(localizeMessage(job.skipped ? 'Файл пропущен получателем' : 'Файл отправлен'),
-      '${localizeMessage('На {0}', [node?.peers[job.peerId]?.name ?? job.peerId])} · ${job.name}',
-      name: job.name, thumbnailPath: thumbnail, kind: 'upload');
-    activities.insert(0, activity);
-    if (activities.length > 40) activities.removeLast();
-    notifyListeners();
+    return thumbnail;
   }
 
   Future<void> _cleanShared(TransferJob job) async {
@@ -670,12 +681,6 @@ class BridgeController extends ChangeNotifier {
     await _saveSettings();
     await platformChannel.invokeMethod<void>('setBackgroundSettings', {'enabled': enabled, 'boot': androidBoot});
     await refreshBackground();
-  }
-
-  Future<void> checkUpdates() async {
-    newerRelease = await checkRelease();
-    updateMessage = newerRelease == null ? localizeMessage("Установлена актуальная версия") : localizeMessage("Доступна {0}", [newerRelease!['version']]);
-    notifyListeners();
   }
 
   bool isFavorite(String peer, SharedFile folder) => favorites.any((f) => f['peer'] == peer && f['folder'] == folder.folderId && f['path'] == folder.relativePath);

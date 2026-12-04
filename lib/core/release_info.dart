@@ -3,7 +3,18 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/services.dart';
 
-const appVersion = '1.0.1';
+const appVersion = '1.0.2';
+
+enum UpdatePlatform {
+  windows('windows-x64-setup.exe'),
+  linux('linux-x64.AppImage'),
+  android('android.apk');
+
+  const UpdatePlatform(this.suffix);
+  final String suffix;
+  bool get needsDetachedSignature => this != android;
+  String filename(String version) => 'linkindrop-$version-$suffix';
+}
 
 final _versionPattern = RegExp(r'^v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$');
 
@@ -25,7 +36,33 @@ int compareVersions(String a, String b) {
   return left.length.compareTo(right.length);
 }
 
-Future<Map<String, String>?> checkRelease() async {
+Map<String, String>? selectRelease(List<dynamic> entries, {
+  required String installedVersion, bool stableOnly = false,
+  UpdatePlatform platform = UpdatePlatform.windows,
+}) {
+  final releases = entries.whereType<Map>().where((release) {
+    final tag = release['tag_name'];
+    if (release['draft'] == true || tag is! String || !tag.startsWith('v')) return false;
+    final version = _versionPattern.firstMatch(tag);
+    return version != null && (!stableOnly || (release['prerelease'] != true && version[4] == null));
+  }).toList()..sort((a, b) => compareVersions(b['tag_name'] as String, a['tag_name'] as String));
+  if (releases.isEmpty) return null;
+  final release = releases.first;
+  final tag = release['tag_name'] as String;
+  if (compareVersions(tag, installedVersion) <= 0) return null;
+  final name = platform.filename(tag.substring(1));
+  final rawAssets = release['assets'];
+  final assets = rawAssets is List ? rawAssets.whereType<Map>().map((asset) => asset['name']).toSet() : const <Object?>{};
+  const base = 'https://github.com/resassance/LinkInDrop/releases';
+  return {
+    'version': tag,
+    'url': '$base/tag/$tag',
+    if (assets.containsAll([name, '$name.sha256', if (platform.needsDetachedSignature) '$name.sha256.sig']))
+      'installer': '$base/download/$tag/$name',
+  };
+}
+
+Future<Map<String, String>?> checkRelease(UpdatePlatform platform) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
   try {
     return await (() async {
@@ -39,12 +76,8 @@ Future<Map<String, String>?> checkRelease() async {
         bytes.addAll(chunk);
         if (bytes.length > 2 * 1024 * 1024) throw FormatException(localizeMessage("Ответ сервера слишком большой"));
       }
-      final releases = (jsonDecode(utf8.decode(bytes)) as List).whereType<Map>().where((r) => r['draft'] != true && r['tag_name'] is String && _versionPattern.hasMatch(r['tag_name'] as String)).toList();
-      releases.sort((a, b) => compareVersions(b['tag_name'] as String, a['tag_name'] as String));
-      if (releases.isEmpty || compareVersions(releases.first['tag_name'] as String, appVersion) <= 0) return null;
-      final tag = releases.first['tag_name'] as String;
-      if (!RegExp(r'^v[0-9A-Za-z.+-]+$').hasMatch(tag)) throw const FormatException('Invalid release tag');
-      return {'version': tag, 'url': 'https://github.com/resassance/LinkInDrop/releases/tag/$tag'};
+      return selectRelease(jsonDecode(utf8.decode(bytes)) as List,
+        installedVersion: appVersion, stableOnly: true, platform: platform);
     })().timeout(const Duration(seconds: 20));
   } finally { client.close(force: true); }
 }

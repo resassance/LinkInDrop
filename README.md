@@ -19,7 +19,7 @@
 
 LinkInDrop connects Android, Windows and Linux devices for file transfers and a shared clipboard. Pair once, select a recipient, review your files and send. Connect over your local network, a private VPN linking your devices, or an optional self-hosted relay for remote access.
 
-**Version 1.0.1.** Install the current version on each device. You can update an existing LinkInDrop installation without removing it; saved settings and paired devices are kept. Both devices must be running for transfers and remote browsing.
+**Version 1.0.2.** Install the current version on each device. You can update an existing LinkInDrop installation without removing it; saved settings and paired devices are kept. Both devices must be running for transfers and remote browsing.
 
 ## Contents
 
@@ -53,11 +53,17 @@ Get packages and SHA-256 checksums from [Releases](https://github.com/resassance
 
 | Platform | Package | Start |
 | --- | --- | --- |
-| Windows x64 | `linkindrop-*-windows-x64.zip` | Extract the entire archive and run `LinkInDrop.exe`. |
-| Linux x64 | `linkindrop-*-linux-x64.tar.gz` | Extract and run `LinkInDrop/LinkInDrop`. Requires GTK 3 and an AppIndicator-compatible desktop session. |
+| Windows x64 | `linkindrop-*-windows-x64-setup.exe` or `linkindrop-*-windows-x64.zip` | Run the setup program, or extract the entire ZIP and run `LinkInDrop.exe`. |
+| Linux x64 | `linkindrop-*-linux-x64.AppImage` or `linkindrop-*-linux-x64.tar.gz` | Make the AppImage executable and run it, or extract the TAR.GZ and run `LinkInDrop/LinkInDrop`. |
 | Android 6+ | `linkindrop-*-android.apk` | Install the APK. Allow installation from the app used to download it. |
 
 On Debian/Ubuntu, Linux runtime dependencies include `libgtk-3-0` and `libayatana-appindicator3-1`; package names vary by distribution. Official APKs use the permanent project signing key, so they can be installed over earlier LinkInDrop versions.
+
+To switch from the Windows ZIP to the installed version, quit LinkInDrop from the tray and run setup under the same Windows account. Setup uses the existing profile. The installed version offers verified updates at launch and from **Check for updates** in Settings.
+
+To switch from the Linux TAR.GZ, quit LinkInDrop and launch the AppImage under the same account. Keep the AppImage in a folder you can write to so LinkInDrop can replace it after you approve an update. Both Linux packages use the host's GTK 3 and AppIndicator libraries. If FUSE is unavailable, launch the AppImage with `APPIMAGE_EXTRACT_AND_RUN=1`.
+
+On Android, **Check for updates** downloads the APK when you approve. Allow LinkInDrop to install apps from this source if Android asks, then confirm the update in the system installer.
 
 ## Connect and transfer
 
@@ -127,6 +133,8 @@ flutter test --timeout 2m
 ```
 
 Build with `flutter build windows --release`, `flutter build linux --release` or `flutter build apk --release`. Run `python tool/package.py windows`, `linux` or `android` to create packages and checksums in `dist/`. Local Android builds without release credentials use development signing; official builds use the pinned release key.
+
+Windows packaging requires NSIS. Linux packaging creates both TAR.GZ and AppImage and verifies pinned upstream AppImage tools before use. For in-app updates on Windows and Linux, set the GitHub Actions repository secret `LINKINDROP_UPDATE_SIGNING_KEY` to a dedicated, unencrypted RSA private key in PEM format. Keep that key outside the repository and use it for subsequent releases. Both desktop builds embed the corresponding public key and sign the update package checksums. Builds without the secret can use manual installation.
 
 ## Project structure
 

@@ -8,6 +8,7 @@ import android.os.Build
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action !in setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED)) return
+        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) AndroidUpdate.cleanPending(context)
         val preferences = context.getSharedPreferences("connection", Context.MODE_PRIVATE)
         if (!preferences.getBoolean("enabled", false) || !preferences.getBoolean("boot", false)) return
         try {

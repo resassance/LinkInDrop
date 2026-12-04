@@ -12,6 +12,9 @@ import 'package:desktop_drop/desktop_drop.dart';
 import '../core/controller.dart';
 import '../core/models.dart';
 import '../core/android_folders.dart';
+import '../core/release_info.dart';
+import '../core/release_update.dart';
+import '../core/linux_update.dart';
 import 'remote_files_dialog.dart';
 import '../core/transfer_queue.dart';
 import '../core/access_rules.dart';
@@ -52,12 +55,36 @@ class BridgeHome extends StatefulWidget {
   State<BridgeHome> createState() => _BridgeHomeState();
 }
 
+enum _AndroidUpdateStep { permission, confirmation }
+
 class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
   BridgeController get c => widget.controller;
   String? _draggingPeer;
   bool _dropping = false;
   final _scroll = ScrollController();
   Activity? _lastActivity;
+  bool _checkingUpdate = false;
+  bool _applyingUpdate = false;
+  ReleaseUpdatePackage? _pendingUpdate;
+  Map<String, String>? _deferredRelease;
+  Timer? _updatePromptRetry;
+  bool _startupUpdateScheduled = false;
+  _AndroidUpdateStep? _androidUpdateStep;
+
+  UpdatePlatform? get _updatePlatform {
+    if (Platform.isWindows) return UpdatePlatform.windows;
+    if (Platform.isLinux) return UpdatePlatform.linux;
+    if (Platform.isAndroid) return UpdatePlatform.android;
+    return null;
+  }
+
+  bool get _canPromptAtStartup => isInstalledWindowsApp || isRunningAppImage || Platform.isAndroid;
+
+  bool _canInstallUpdate(UpdatePlatform platform) => switch (platform) {
+    UpdatePlatform.windows => isInstalledWindowsApp && hasDesktopUpdateKey,
+    UpdatePlatform.linux => isRunningAppImage && hasDesktopUpdateKey,
+    UpdatePlatform.android => true,
+  };
 
   @override
   void initState() {
@@ -65,15 +92,183 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _lastActivity = c.activities.isEmpty ? null : c.activities.first;
     c.addListener(_feedback);
+    c.addListener(_onUpdateStateChanged);
     c.pairingApproval = _approve;
     c.mobileActive = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     if (widget.start) unawaited(c.start());
+    _onUpdateStateChanged();
+  }
+
+  void _onUpdateStateChanged() {
+    _applyReadyUpdate();
+    if (_startupUpdateScheduled || c.loading || c.node == null) return;
+    _startupUpdateScheduled = true;
+    if (_canPromptAtStartup) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_checkUpdates(automatic: true));
+      });
+    }
+  }
+
+  void _updateNotice(String message) {
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
+  Future<void> _checkUpdates({bool automatic = false}) async {
+    if (!mounted) return;
+    final platform = _updatePlatform;
+    if (platform == null || _checkingUpdate || _applyingUpdate ||
+        _pendingUpdate != null || _androidUpdateStep != null) return;
+    _updatePromptRetry?.cancel();
+    final deferred = _deferredRelease;
+    _deferredRelease = null;
+    setState(() => _checkingUpdate = true);
+    var accepted = false;
+    try {
+      final release = automatic && deferred != null ? deferred : await checkRelease(platform);
+      if (!mounted) return;
+      if (release == null) {
+        if (!automatic) _updateNotice(tr(context, "Установлена актуальная версия"));
+        return;
+      }
+      if (automatic && (ModalRoute.of(context)?.isCurrent != true ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed)) {
+        _deferredRelease = release;
+        if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+          _updatePromptRetry = Timer(const Duration(seconds: 3), () => unawaited(_checkUpdates(automatic: true)));
+        }
+        return;
+      }
+      final installer = _canInstallUpdate(platform) ? release['installer'] : null;
+      accepted = await showDialog<bool>(context: context, builder: (context) => AlertDialog(
+        title: Text(tr(context, "Доступна {0}", [release['version']!])),
+        content: installer == null ? null : Text(tr(context, platform == UpdatePlatform.android
+          ? "LinkInDrop скачает обновление и откроет установщик Android после завершения текущих передач."
+          : "LinkInDrop скачает обновление и перезапустится после завершения текущих передач.")),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: Text(tr(context, "Позже"))),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: Text(tr(context,
+            installer == null ? "Открыть страницу обновления" : "Установить обновление"))),
+        ],
+      )) == true;
+      if (!mounted || !accepted) return;
+      if (installer == null) {
+        await openRelease(release['url']!);
+        return;
+      }
+      _updateNotice(tr(context, "Скачивается обновление"));
+      final package = await downloadReleaseUpdate(installer, platform);
+      if (!mounted) {
+        await package.discard();
+        return;
+      }
+      _pendingUpdate = package;
+      if (_transfersActive) {
+        _updateNotice(tr(context, "Обновление установится после завершения передач"));
+      }
+      _applyReadyUpdate();
+    } catch (_) {
+      if (mounted && (!automatic || accepted)) {
+        _updateNotice(tr(context, "Не удалось обновить LinkInDrop"));
+      }
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
+  }
+
+  bool get _transfersActive => c.node?.hasActiveTransfers == true || c.queue?.active != null;
+
+  void _applyReadyUpdate() {
+    final package = _pendingUpdate;
+    final platform = _updatePlatform;
+    if (!mounted || package == null || platform == null || _applyingUpdate ||
+        _androidUpdateStep != null || _transfersActive) return;
+    if (platform == UpdatePlatform.android && !c.mobileActive) return;
+    _applyingUpdate = true;
+    unawaited(_applyUpdate(package, platform));
+  }
+
+  void _allowTransfers(bool allowed) {
+    c.node?.acceptingRequests = allowed;
+    c.queue?.setDispatchPaused(!allowed);
+  }
+
+  Future<void> _applyUpdate(ReleaseUpdatePackage package, UpdatePlatform platform) async {
+    Process? installer;
+    try {
+      await package.verify();
+      if (!mounted || _transfersActive ||
+          (platform == UpdatePlatform.android && !c.mobileActive)) return;
+      _allowTransfers(false);
+      if (platform == UpdatePlatform.android) {
+        if (await openAndroidUpdate(package.file)) {
+          _pendingUpdate = null;
+          _androidUpdateStep = _AndroidUpdateStep.confirmation;
+        } else {
+          _androidUpdateStep = _AndroidUpdateStep.permission;
+          _allowTransfers(true);
+        }
+        return;
+      }
+      installer = platform == UpdatePlatform.windows
+          ? await package.launchWindowsInstaller()
+          : await launchAppImageUpdate(package.file, expectedChecksum: package.checksum);
+      if (platform == UpdatePlatform.linux) {
+        try { await package.discard(); } catch (_) {}
+      }
+      await c.shutdown();
+      exit(0);
+    } catch (_) {
+      installer?.kill();
+      _allowTransfers(true);
+      _pendingUpdate = null;
+      try { await package.discard(); } catch (_) {}
+      if (mounted) _updateNotice(tr(context, "Не удалось обновить LinkInDrop"));
+    } finally {
+      if (mounted) setState(() => _applyingUpdate = false);
+    }
+  }
+
+  Future<void> _resumeAndroidUpdate() async {
+    if (_applyingUpdate) return;
+    switch (_androidUpdateStep) {
+      case _AndroidUpdateStep.confirmation:
+        setState(() => _androidUpdateStep = null);
+        _allowTransfers(true);
+      case _AndroidUpdateStep.permission:
+        _applyingUpdate = true;
+        var permitted = false;
+        try {
+          permitted = await canInstallAndroidUpdate();
+        } catch (_) {}
+        if (!mounted) return;
+        setState(() {
+          _applyingUpdate = false;
+          _androidUpdateStep = null;
+        });
+        if (permitted) {
+          _applyReadyUpdate();
+        } else {
+          final package = _pendingUpdate;
+          setState(() => _pendingUpdate = null);
+          try { await package?.discard(); } catch (_) {}
+          if (mounted) _updateNotice(tr(context, "Разрешите LinkInDrop устанавливать обновления Android"));
+        }
+      case null:
+        _applyReadyUpdate();
+    }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     c.mobileActive = state == AppLifecycleState.resumed;
+    if (c.mobileActive && _deferredRelease != null) {
+      unawaited(_checkUpdates(automatic: true));
+    }
     if (state == AppLifecycleState.resumed && c.isAndroid && !c.loading) {
+      unawaited(_resumeAndroidUpdate());
       unawaited(c.refreshBackground());
       unawaited(c.handleShared());
       unawaited(c.node?.checkPeers());
@@ -85,6 +280,8 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     c.removeListener(_feedback);
+    c.removeListener(_onUpdateStateChanged);
+    _updatePromptRetry?.cancel();
     c.pairingApproval = null;
     _scroll.dispose();
     super.dispose();
@@ -659,7 +856,9 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
       TextButton.icon(onPressed: c.busy ? null : _relaySettings, icon: Icon(Icons.public_rounded),
         label: Text(tr(context, "Настроить доступ без VPN"))),
           const Divider(height: 32),
-          ReliabilityPanel(controller: c, openFolder: (peer, folder) => _browseFiles(target: peer, initial: folder)),
+          ReliabilityPanel(controller: c, openFolder: (peer, folder) => _browseFiles(target: peer, initial: folder),
+            onCheckUpdates: _checkingUpdate || _applyingUpdate || _pendingUpdate != null || _androidUpdateStep != null
+              ? null : _checkUpdates),
         ],
       ],
     ];
@@ -766,12 +965,13 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
           Text(activity.detail, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(color: subdued, fontSize: 12)), const SizedBox(height: 4),
           Text(activity.title, style: TextStyle(color: activity.error ? Theme.of(context).colorScheme.error : successColor(context), fontSize: 12)),
         ])),
-        if (activity.path == null) Text('${activity.time.hour.toString().padLeft(2, '0')}:${activity.time.minute.toString().padLeft(2, '0')}', style: TextStyle(color: subdued, fontSize: 12))
-        else IconButton(icon: const Icon(Icons.open_in_new_rounded), tooltip: tr(context, 'Открыть файл'), onPressed: () => c.run(() async {
+        if (activity.path != null) IconButton(icon: const Icon(Icons.open_in_new_rounded), tooltip: tr(context, 'Открыть файл'), onPressed: () => c.run(() async {
           if (activity.path!.startsWith('content://')) { await c.platformChannel.invokeMethod<void>('openReceivedFile', {'location': activity.path}); return; }
           final result = await OpenFilex.open(activity.path!);
           if (result.type != ResultType.done) throw FileSystemException(result.message);
-        })),
+        })) else if (activity.time case final time?)
+          Text('${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}',
+            style: TextStyle(color: subdued, fontSize: 12)),
       ]))),
       if (!receivedOnly) for (final activity in errors) ListTile(contentPadding: EdgeInsets.zero, onTap: () => _showActivity(activity),
         leading: Icon(Icons.error_outline_rounded, color: Theme.of(context).colorScheme.error), title: Text(activity.title), subtitle: Text(activity.detail.split(tr(context, "\n\nПодробности:")).first)),

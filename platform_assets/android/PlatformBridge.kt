@@ -24,11 +24,13 @@ class PlatformBridge(private val context: Context, engine: FlutterEngine) {
     val folders = FolderAccess(context) { activity }
     val media = MediaLibrary(context) { activity }
     private val received = ReceiveFiles(context)
+    private val androidUpdate = AndroidUpdate(context)
     private val channel = MethodChannel(engine.dartExecutor.binaryMessenger, "linkindrop/system")
     private fun resolverType(uri: Uri): String = context.contentResolver.getType(uri) ?: "application/octet-stream"
     fun attach(value: MainActivity) { activity = value }
     fun detach(value: MainActivity) { if (activity === value) { media.detach(); activity = null } }
     fun shared() { channel.invokeMethod("shared", null) }
+    fun onAndroidUpdateResult(requestCode: Int): Boolean = androidUpdate.onActivityResult(requestCode)
     private val localNetwork = LocalNetwork(context) { channel.invokeMethod("localNetworkChanged", null) }
     init {
         channel.setMethodCallHandler { call, result ->
@@ -94,6 +96,8 @@ class PlatformBridge(private val context: Context, engine: FlutterEngine) {
                         if (uri.scheme != "https" || uri.host != "github.com" || !uri.path.orEmpty().startsWith("/resassance/LinkInDrop/releases/")) throw IllegalArgumentException("Invalid release URL")
                         context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); result.success(null)
                     }
+                    "canInstallAndroidUpdate" -> result.success(androidUpdate.canInstall())
+                    "openAndroidUpdate" -> openAndroidUpdate(requireNotNull(call.argument<String>("path")), result)
                     "clipboardSensitive" -> {
                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         result.success(clipboard.primaryClipDescription?.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true)
@@ -115,6 +119,17 @@ class PlatformBridge(private val context: Context, engine: FlutterEngine) {
                     else -> result.notImplemented()
                 }
             } catch (error: Exception) { result.error("system", error.message, null) }
+        }
+    }
+    private fun openAndroidUpdate(path: String, result: MethodChannel.Result) {
+        worker.execute {
+            try {
+                val apk = androidUpdate.verify(path)
+                main.post {
+                    try { result.success(androidUpdate.open(checkNotNull(activity), apk)) }
+                    catch (error: Exception) { result.error("androidUpdate", error.message, null) }
+                }
+            } catch (error: Exception) { main.post { result.error("androidUpdate", error.message, null) } }
         }
     }
     @Suppress("DEPRECATION")

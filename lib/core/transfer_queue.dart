@@ -63,6 +63,7 @@ class TransferQueue extends ChangeNotifier {
   TransferJob? active;
   bool _pumping = false;
   bool _stopped = false;
+  bool _dispatchPaused = false;
   bool _backupEnabled = true;
   Future<void> _saving = Future.value();
   Future<void>? _worker;
@@ -99,14 +100,23 @@ class TransferQueue extends ChangeNotifier {
   }
 
   void start() {
-    if (_stopped || _pumping) return;
+    if (_stopped || _pumping || _dispatchPaused) return;
     _worker = _pump();
+  }
+
+  void setDispatchPaused(bool paused) {
+    _dispatchPaused = paused;
+    if (paused) {
+      _retry?.cancel();
+    } else {
+      start();
+    }
   }
 
   Future<void> _pump() async {
     _pumping = true;
     try {
-      while (!_stopped) {
+      while (!_stopped && !_dispatchPaused) {
         final waiting = jobs.where((j) => j.state == 'waiting' && (j.kind != 'backup' || _backupEnabled) && (j.nextAttempt == null || !j.nextAttempt!.isAfter(DateTime.now())));
         if (waiting.isEmpty) break;
         final ordered = waiting.toList()..sort((a, b) {
@@ -146,7 +156,7 @@ class TransferQueue extends ChangeNotifier {
     } finally {
       _pumping = false;
       final deferred = jobs.where((j) => j.state == 'waiting' && j.nextAttempt != null).toList();
-      if (!_stopped && deferred.isNotEmpty) {
+      if (!_stopped && !_dispatchPaused && deferred.isNotEmpty) {
         deferred.sort((a, b) => a.nextAttempt!.compareTo(b.nextAttempt!));
         final delay = deferred.first.nextAttempt!.difference(DateTime.now());
         _retry?.cancel();

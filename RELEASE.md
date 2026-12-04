@@ -1,13 +1,13 @@
-# LinkInDrop 1.0.1
+# LinkInDrop 1.0.2
 
-Устройства, уже привязанные по локальной сети, теперь автоматически обмениваются маршрутами через общий ретранслятор. Пока устройства ещё видят друг друга, укажите на обоих один адрес ретранслятора и дождитесь подключения. После смены сети можно открыть общие папки домашнего устройства и скачать нужные файлы. Локальные QR-коды работают после отключения ретранслятора.
+- **Windows x64:** появился установщик для текущего пользователя. ZIP также доступен.
+- **Linux x64:** появился AppImage с обновлением из приложения. TAR.GZ также доступен.
+- **Android:** LinkInDrop скачивает новый APK и передаёт его системному установщику. Android попросит подтвердить установку.
+- Проверка обновлений доступна при запуске и в настройках. Установка ждёт завершения текущих передач.
+- Недавние отправки сохраняются после перезапуска. Записи из прежних версий восстанавливаются, если соответствующие передачи ещё есть в очереди.
 
-Для доступа через интернет нужен собственный ретранслятор. [Настройка ретранслятора](https://github.com/resassance/LinkInDrop/blob/v1.0.1/relay_server/README.md).
-
-**Android:** установите APK поверх предыдущей версии. **Windows x64 и Linux x64:** распакуйте архив целиком и запустите LinkInDrop.
+**Переход с 1.0.1.** Закройте LinkInDrop через трей. На Windows запустите Setup, на Linux распаковывать AppImage не требуется — разрешите его выполнение и запустите файл. Используйте ту же учётную запись. На Android установите APK поверх предыдущей версии. Для будущих обновлений в LinkInDrop откройте **«Настройки» → «Проверить обновления»**.
 
 ---
 
-Previously paired devices now exchange routes after you configure the same self-hosted relay on both devices. Configure it while the devices can still reach each other. You can then browse and download shared files from another network. Local pairing codes remain valid after disabling the relay.
-
-[Relay setup](https://github.com/resassance/LinkInDrop/blob/v1.0.1/relay_server/README.md).
+This release adds a Windows installer, an updateable Linux AppImage and Android APK updates through the system installer. Completed outgoing transfers now survive restarts. The Windows ZIP and Linux TAR.GZ remain available.
