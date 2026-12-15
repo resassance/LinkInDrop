@@ -21,6 +21,10 @@ LinkInDrop connects Android, Windows and Linux devices for file transfers and a 
 
 **Version 1.0.2.** Install the current version on each device. You can update an existing LinkInDrop installation without removing it; saved settings and paired devices are kept. Both devices must be running for transfers and remote browsing.
 
+### First transfer: PC → Android
+
+[Install LinkInDrop](#install) on both devices and [pair them](#connect-and-transfer) once. Select your phone on the PC, drag a photo into the window and check the thumbnail. Click **Transfer**, then open the received photo on the phone. You can leave folder sharing off.
+
 ## Contents
 
 - [Features](#features)
