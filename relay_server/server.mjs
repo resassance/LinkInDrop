@@ -7,6 +7,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 export function createRelay({ maxRooms = 1000, maxTunnels = 2000, tls } = {}) {
   const rooms = new Map();
+  const aliases = new Map();
   const pending = new Map();
   const sockets = new Set();
   const connections = new Set();
@@ -64,25 +65,57 @@ export function createRelay({ maxRooms = 1000, maxTunnels = 2000, tls } = {}) {
     if (recent && now - recent.start < 60000 && recent.count >= 600) { reject(socket, 429); return; }
     upgrades.set(address, recent && now - recent.start < 60000 ? { ...recent, count: recent.count + 1 } : { start: now, count: 1 });
     if (url.pathname === '/host') {
-      if (rooms.has(room) || rooms.size >= maxRooms) { reject(socket, 409); return; }
+      if (rooms.has(room) || aliases.has(room) || rooms.size >= maxRooms) { reject(socket, 409); return; }
       wsServer.handleUpgrade(req, socket, head, ws => {
         if (rooms.has(room)) { ws.close(1008); return; }
         track(ws);
         rooms.set(room, ws);
-        ws.on('message', () => ws.close(1008));
-        ws.on('close', () => { if (rooms.get(room) === ws) rooms.delete(room); });
+        const routes = new Set();
+        const clearRoutes = () => {
+          for (const key of routes) aliases.delete(key);
+          routes.clear();
+        };
+        const supportsRoutes = url.searchParams.get('routes') === '1';
+        if (supportsRoutes) ws.send(JSON.stringify({ type: 'routes' }));
+        ws.on('message', (bytes, binary) => {
+          if (!supportsRoutes || binary || bytes.length > 4096) { ws.close(1008); return; }
+          let data;
+          try { data = JSON.parse(bytes.toString()); } catch { ws.close(1008); return; }
+          if (data?.type !== 'routes' || !Array.isArray(data.rooms) || data.rooms.length > 64 ||
+              !data.rooms.every(key => typeof key === 'string' && /^[A-Za-z0-9_-]{43}$/.test(key))) {
+            ws.close(1008); return;
+          }
+          clearRoutes();
+          for (const key of data.rooms) {
+            if (rooms.has(key) || aliases.has(key)) continue;
+            routes.add(key);
+            aliases.set(key, room);
+          }
+          ws.send(JSON.stringify({ type: 'registered', count: routes.size }));
+        });
+        ws.on('close', () => {
+          clearRoutes();
+          if (rooms.get(room) === ws) rooms.delete(room);
+          for (const [id, partner] of pending) {
+            if (partner.room !== room) continue;
+            clearTimeout(partner.timer);
+            pending.delete(id);
+            partner.ws.terminate();
+          }
+        });
       });
     } else if (url.pathname === '/join') {
-      const host = rooms.get(room);
+      const target = aliases.get(room) ?? room;
+      const host = rooms.get(target);
       if (!host || host.readyState !== WebSocket.OPEN) { reject(socket, 503); return; }
-      if ([...pending.values()].filter(p => p.room === room).length >= 16) { reject(socket, 429); return; }
+      if (pending.size >= maxTunnels || [...pending.values()].filter(p => p.room === target).length >= 16) { reject(socket, 429); return; }
       wsServer.handleUpgrade(req, socket, head, ws => {
         track(ws);
         ws.pause();
         const id = crypto.randomBytes(24).toString('base64url');
         const timer = setTimeout(() => { pending.delete(id); ws.terminate(); }, 15000);
         timer.unref();
-        pending.set(id, { room, ws, timer });
+        pending.set(id, { room: target, ws, timer });
         ws.on('close', () => { clearTimeout(timer); pending.delete(id); });
         host.send(JSON.stringify({ type: 'open', id }));
       });

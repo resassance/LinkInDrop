@@ -66,6 +66,10 @@ bool isConnectionHost(String host) {
     RegExp(r'^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?$').hasMatch(label));
 }
 
+class ExpiredInvite extends FormatException {
+  ExpiredInvite() : super(localizeMessage("Код истёк. Создайте новый"));
+}
+
 class PairInvite {
   PairInvite({required this.id, required this.name, required this.host,
     required this.port, required this.fingerprint, required this.secret,
@@ -100,7 +104,8 @@ class PairInvite {
         data['host'] is! String || !isConnectionHost(data['host'] as String) ||
         data['port'] is! int || (data['port'] as int) < 1 ||
         (data['port'] as int) > 65535 || data['expires'] is! int ||
-        data['id'] is! String || data['name'] is! String ||
+        data['id'] is! String || (data['id'] as String).length > 100 ||
+        data['name'] is! String || (data['name'] as String).length > 80 ||
         data['fingerprint'] is! String || data['secret'] is! String ||
         !RegExp(r'^[a-f0-9]{64}$').hasMatch(data['fingerprint'] as String) ||
         !RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(data['secret'] as String)) {
@@ -108,12 +113,12 @@ class PairInvite {
     }
     if ((data['relayUrl'] != null || data['relayRoom'] != null) &&
         (data['relayUrl'] is! String || !validRelayUrl(data['relayUrl'] as String) ||
-        data['relayRoom'] is! String || !RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(data['relayRoom'] as String))) {
-      throw const FormatException('Invalid relay address');
+        data['relayRoom'] is! String || !relayRoomPattern.hasMatch(data['relayRoom'] as String))) {
+      throw FormatException(localizeMessage("Нужен адрес wss:// сервера ретрансляции"));
     }
     final expires = DateTime.fromMillisecondsSinceEpoch(data['expires'] as int);
     if (!expires.isAfter(DateTime.now())) {
-      throw FormatException(localizeMessage("Код истёк. Создайте новый"));
+      throw ExpiredInvite();
     }
     return PairInvite(id: data['id'] as String, name: data['name'] as String,
       host: data['host'] as String, port: data['port'] as int,
@@ -144,6 +149,8 @@ class Peer {
   bool incomingFilesEnabled;
   String? relayUrl;
   String? relayRoom;
+  String? relayOffer;
+  String? offeredRoom;
   bool activeRelay = false;
   int? latencyMs;
   String? connectionFailure;
@@ -159,7 +166,10 @@ class Peer {
     'port': port, 'fingerprint': fingerprint, 'incomingToken': incomingToken,
     'outgoingToken': outgoingToken, 'clipboardEnabled': clipboardEnabled,
     'remoteHost': remoteHost, 'remotePort': remotePort,
-    'incomingFilesEnabled': incomingFilesEnabled, 'relayUrl': relayUrl, 'relayRoom': relayRoom,
+    'incomingFilesEnabled': incomingFilesEnabled,
+    if (relayUrl != null && !Uri.parse(relayUrl!).host.endsWith('.trycloudflare.com')) ...{
+      'relayUrl': relayUrl, 'relayRoom': relayRoom,
+    },
     'additionalHosts': additionalHosts};
 
   factory Peer.fromJson(Map<String, dynamic> data) => Peer(
@@ -257,7 +267,7 @@ class ClipboardPayload {
   final String type;
   final Uint8List data;
   final DateTime createdAt;
-  String get digest => sha256.convert([...utf8.encode(type), ...data]).toString();
+  String get digest => '$type:${sha256.convert(data)}';
   String get text => utf8.decode(data);
 
   Map<String, dynamic> toJson() => {'id': id, 'type': type,
@@ -293,13 +303,25 @@ class ClipboardPayload {
 }
 
 class Activity {
-  Activity(this.title, this.detail, {this.path, this.thumbnailPath, this.name, this.kind, this.error = false})
-      : time = DateTime.now();
+  Activity(this.title, this.detail, {this.path, this.thumbnailPath, this.name, this.kind, this.error = false,
+    this.parentUri, this.relative, this.size, DateTime? time}) : time = time ?? DateTime.now();
+  Activity.received(Map<String, dynamic> receipt, String? sender)
+      : title = receipt['skipped'] == true ? localizeMessage("Файл пропущен") : localizeMessage("Файл получен"),
+        detail = sender == null ? '' : localizeMessage("От {0}", [sender]),
+        name = receipt['name'] as String?, path = receipt['location'] as String,
+        parentUri = receipt['parent'] as String?, relative = receipt['relative'] as String?,
+        size = receipt['skipped'] == true ? null : receipt['size'] as int?,
+        time = DateTime.tryParse(receipt['receivedAt'] as String? ?? '')?.toLocal(),
+        kind = 'download', thumbnailPath = null, error = false;
   Activity.outgoing(this.title, this.detail, {required this.name, this.thumbnailPath, this.time})
-      : path = null, kind = 'upload', error = false;
+      : path = null, parentUri = null, relative = null, size = null, kind = 'upload', error = false;
   final String title;
   final String detail;
   final String? path;
+  final String? parentUri;
+  final String? relative;
+  final int? size;
+  bool get isReceivedFile => path != null && kind != 'upload' && !error;
   final bool error;
   final String? thumbnailPath;
   final String? name;

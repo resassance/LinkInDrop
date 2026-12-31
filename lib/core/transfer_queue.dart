@@ -53,7 +53,8 @@ class TransferJob {
 
 class TransferQueue extends ChangeNotifier {
   TransferQueue({required this.directory, required this.execute,
-    required this.interrupt, required this.completed, required this.discard});
+    required this.interrupt, required this.completed, required this.discard, this.peerAvailable});
+  final bool Function(String)? peerAvailable;
   final Directory directory;
   final Future<void> Function(TransferJob, void Function(double)) execute;
   final void Function() interrupt;
@@ -104,6 +105,18 @@ class TransferQueue extends ChangeNotifier {
     _worker = _pump();
   }
 
+  void peerOnline(String id) {
+    var pending = false;
+    for (final job in jobs.where((job) => job.peerId == id && job.state == 'waiting')) {
+      job.nextAttempt = null;
+      pending = true;
+    }
+    if (pending) start();
+  }
+
+  bool _ready(TransferJob job) => job.state == 'waiting' &&
+      (job.kind != 'backup' || _backupEnabled) && peerAvailable?.call(job.peerId) != false;
+
   void setDispatchPaused(bool paused) {
     _dispatchPaused = paused;
     if (paused) {
@@ -117,7 +130,7 @@ class TransferQueue extends ChangeNotifier {
     _pumping = true;
     try {
       while (!_stopped && !_dispatchPaused) {
-        final waiting = jobs.where((j) => j.state == 'waiting' && (j.kind != 'backup' || _backupEnabled) && (j.nextAttempt == null || !j.nextAttempt!.isAfter(DateTime.now())));
+        final waiting = jobs.where((j) => _ready(j) && (j.nextAttempt == null || !j.nextAttempt!.isAfter(DateTime.now())));
         if (waiting.isEmpty) break;
         final ordered = waiting.toList()..sort((a, b) {
           final priority = b.priority.compareTo(a.priority);
@@ -155,7 +168,7 @@ class TransferQueue extends ChangeNotifier {
       }
     } finally {
       _pumping = false;
-      final deferred = jobs.where((j) => j.state == 'waiting' && j.nextAttempt != null).toList();
+      final deferred = jobs.where((j) => _ready(j) && j.nextAttempt != null).toList();
       if (!_stopped && !_dispatchPaused && deferred.isNotEmpty) {
         deferred.sort((a, b) => a.nextAttempt!.compareTo(b.nextAttempt!));
         final delay = deferred.first.nextAttempt!.difference(DateTime.now());

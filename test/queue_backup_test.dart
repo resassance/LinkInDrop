@@ -8,6 +8,38 @@ import 'package:linkindrop/core/shared_folders.dart';
 import 'package:linkindrop/core/transfer_queue.dart';
 
 void main() {
+  test('offline recipients wait without blocking other devices or resuming paused files', () async {
+    final root = await Directory.systemTemp.createTemp('lid-queue-network-');
+    final online = {'laptop'};
+    final sent = <String>[];
+    final finished = Completer<void>();
+    final queue = TransferQueue(directory: root, peerAvailable: online.contains,
+      execute: (job, _) async => sent.add(job.id), discard: (_) async {}, interrupt: () {},
+      completed: (job) async { if (job.id == 'second') finished.complete(); });
+    final first = TransferJob(id: 'first', peerId: 'laptop', kind: 'upload', name: 'one');
+    final second = TransferJob(id: 'second', peerId: 'phone', kind: 'upload', name: 'two');
+    final paused = TransferJob(id: 'paused', peerId: 'phone', kind: 'upload', name: 'three', state: 'paused');
+    final firstDone = Completer<void>();
+    queue.addListener(() {
+      if (first.state == 'completed' && !firstDone.isCompleted) firstDone.complete();
+    });
+    try {
+      await queue.addAll([second, paused, first]);
+      await firstDone.future;
+      expect(sent, ['first']);
+      expect(second.attempts, 0);
+      expect(second.state, 'waiting');
+      online.add('phone');
+      queue.peerOnline('phone');
+      await finished.future;
+      expect(sent, ['first', 'second']);
+      expect(paused.state, 'paused');
+    } finally {
+      await queue.close();
+      await root.delete(recursive: true);
+    }
+  });
+
   test('dispatch pause holds new transfers until it is lifted', () async {
     final root = await Directory.systemTemp.createTemp('linkindrop-queue-dispatch-');
     final completed = Completer<void>();

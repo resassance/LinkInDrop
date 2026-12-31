@@ -31,6 +31,35 @@ class ReceiveFiles(private val context: Context) {
         if (path.length > 2048 || result.any { it.isEmpty() || it == "." || it == ".." || it.contains('\\') || it.contains(':') }) throw IllegalArgumentException("Invalid destination")
         return result
     }
+    fun parentFor(call: MethodCall): Uri {
+        val location = requireNotNull(call.argument<String>("location"))
+        if (!location.startsWith("content://")) {
+            val inbox = File(context.filesDir, "inbox").canonicalFile
+            val file = File(location).canonicalFile
+            if (!file.isFile || !file.path.startsWith(inbox.path + File.separator)) throw java.io.FileNotFoundException()
+            val parent = requireNotNull(file.parentFile)
+            val id = if (parent == inbox) "received" else "received:" + parent.relativeTo(inbox).invariantSeparatorsPath
+            return DocumentsContract.buildDocumentUri("${context.packageName}.received", id)
+        }
+        val file = Uri.parse(location)
+        require(DocumentsContract.isTreeUri(file))
+        val treeId = DocumentsContract.getTreeDocumentId(file)
+        val tree = DocumentsContract.buildTreeDocumentUri(requireNotNull(file.authority), treeId)
+        if (resolver.persistedUriPermissions.none { it.uri == tree && it.isReadPermission }) throw SecurityException()
+        if (resolver.query(file, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)
+                ?.use { it.moveToFirst() } != true) throw java.io.FileNotFoundException()
+        val saved = call.argument<String>("parent")?.let(Uri::parse)
+        if (saved != null) {
+            require(saved.scheme == "content" && saved.authority == file.authority &&
+                DocumentsContract.isTreeUri(saved) && DocumentsContract.getTreeDocumentId(saved) == treeId)
+            return DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getDocumentId(saved))
+        }
+        var parent = DocumentsContract.buildDocumentUriUsingTree(tree, treeId)
+        for (part in parts(requireNotNull(call.argument<String>("relative"))).dropLast(1)) {
+            parent = find(parent, part)?.takeIf { it.second }?.first ?: throw java.io.FileNotFoundException()
+        }
+        return parent
+    }
     private fun find(parent: Uri, name: String): Pair<Uri, Boolean>? {
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(parent, DocumentsContract.getDocumentId(parent))
         resolver.query(children, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE), null, null, null)?.use { cursor ->
@@ -61,7 +90,8 @@ class ReceiveFiles(private val context: Context) {
         var existing = find(parent, name)
         if (existing?.second == true) throw IllegalArgumentException(NativeStrings.text(context, "Вместо файла уже существует папка"))
         val policy = call.argument<String>("policy") ?: "rename"
-        if (existing != null && policy == "skip") return mapOf("location" to existing.first.toString(), "skipped" to true)
+        if (existing != null && policy == "skip") return mapOf("location" to existing.first.toString(),
+            "parent" to parent.toString(), "name" to name, "skipped" to true)
         if (existing != null && policy != "replace") {
             val index = name.lastIndexOf('.')
             val stem = if (index > 0) name.substring(0, index) else name
@@ -81,7 +111,7 @@ class ReceiveFiles(private val context: Context) {
             if (existing != null) oldBackup = DocumentsContract.renameDocument(resolver, existing.first, ".linkindrop-old-${UUID.randomUUID()}") ?: throw IllegalArgumentException(NativeStrings.text(context, "Не удалось сохранить предыдущий файл"))
             val target = DocumentsContract.renameDocument(resolver, temporary, name) ?: throw IllegalArgumentException(NativeStrings.text(context, "Не удалось завершить получение"))
             oldBackup?.let { try { DocumentsContract.deleteDocument(resolver, it) } catch (_: Exception) {} }
-            return mapOf("location" to target.toString(), "skipped" to false)
+            return mapOf("location" to target.toString(), "parent" to parent.toString(), "name" to name, "skipped" to false)
         } catch (error: Exception) {
             oldBackup?.let { try { DocumentsContract.renameDocument(resolver, it, name) } catch (_: Exception) {} }
             try { DocumentsContract.deleteDocument(resolver, temporary) } catch (_: Exception) {}

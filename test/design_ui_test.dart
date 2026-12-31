@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -13,6 +12,7 @@ import 'package:linkindrop/core/node.dart';
 import 'package:linkindrop/ui/app.dart';
 import 'package:linkindrop/ui/attachment_sheet.dart';
 import 'package:linkindrop/ui/app_theme.dart';
+import 'package:linkindrop/ui/connection_panel.dart';
 import 'package:linkindrop/ui/media_composer.dart';
 
 class _MobileController extends BridgeController {
@@ -21,6 +21,20 @@ class _MobileController extends BridgeController {
   bool get isAndroid => true;
   @override
   Future<void> pushClipboard() async { sent++; record(Activity('Буфер отправлен', 'CRNEBRIS', kind: 'clipboard')); }
+}
+
+class _HistoryController extends BridgeController {
+  _HistoryController(this.mobile);
+  final bool mobile;
+  Activity? revealed;
+
+  @override
+  bool get isAndroid => mobile;
+
+  @override
+  Future<void> revealReceivedFile(Activity activity) async {
+    revealed = activity;
+  }
 }
 
 class _Library extends MediaLibrary {
@@ -89,6 +103,133 @@ void main() {
   });
   tearDown(() { TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null); });
 
+  testWidgets('first connection, bridge setup and code validation fit a phone', (tester) async {
+    final controller = _MobileController()..loading = false..languagePreference = 'ru'..themePreference = 'light';
+    final key = GlobalKey();
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(RepaintBoundary(key: key, child: LinkInDropApp(controller: controller, start: false)));
+    await tester.pumpAndSettle();
+    expect(find.text('Показать QR'), findsOneWidget);
+    expect(find.text('Сканировать QR'), findsOneWidget);
+    await capture(tester, key, 'connection-mobile');
+    await tester.tap(find.byKey(const ValueKey('bridge-status')));
+    await tester.pumpAndSettle();
+    expect(find.byType(BridgeDialog), findsOneWidget);
+    await tester.enterText(find.byType(TextFormField), 'ws://example.org');
+    await tester.tap(find.text('Подключить'));
+    await tester.pumpAndSettle();
+    expect(find.text('Укажите домен или ссылку HTTPS / WSS'), findsOneWidget);
+    await tester.tap(find.text('Закрыть'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Ввести код'));
+    await tester.pumpAndSettle();
+    expect(find.byType(CodeDialog), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'broken');
+    await tester.pumpAndSettle();
+    expect(find.text('Неверный код подключения'), findsOneWidget);
+    final invite = PairInvite(id: 'phone', name: 'Studio', host: '192.168.1.1', port: 1,
+      fingerprint: 'a' * 64, secret: randomToken(), expiresAt: DateTime.now().add(const Duration(minutes: 5)),
+      relayUrl: 'wss://bridge.example.org', relayRoom: randomToken());
+    await tester.enterText(find.byType(TextField), invite.encode());
+    await tester.pumpAndSettle();
+    expect(find.text('Мост через bridge.example.org'), findsOneWidget);
+    expect(controller.relayAddress, isNull);
+    await tester.tap(find.text('Отмена'));
+    await tester.pumpAndSettle();
+    controller.themePreference = 'dark';
+    controller.languagePreference = 'en';
+    await tester.binding.setSurfaceSize(const Size(320, 660));
+    controller.changed();
+    await tester.pumpAndSettle();
+    expect(find.text('Connect your devices'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    controller.dispose();
+  });
+
+  testWidgets('desktop offers the temporary bridge and a custom server', (tester) async {
+    final controller = BridgeController()..loading = false..languagePreference = 'ru'..themePreference = 'dark'..deviceName = 'Studio';
+    final key = GlobalKey();
+    await tester.binding.setSurfaceSize(const Size(1120, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(RepaintBoundary(key: key, child: LinkInDropApp(controller: controller, start: false)));
+    await tester.pumpAndSettle();
+    await capture(tester, key, 'connection-desktop');
+    await tester.tap(find.byKey(const ValueKey('bridge-status')));
+    await tester.pumpAndSettle();
+    await capture(tester, key, 'bridge-desktop');
+    await tester.tap(find.text('У меня есть адрес сервера'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TextFormField), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    controller.dispose();
+  });
+
+  for (final size in [const Size(360, 800), const Size(1240, 888)]) {
+    testWidgets('home reveals the selected incoming file and received search filters at ${size.width}', (tester) async {
+      final mobile = size.width < 700;
+      final c = _HistoryController(mobile)..loading = false..deviceName = 'Studio'
+        ..languagePreference = 'ru'..themePreference = 'light';
+      c.node = BridgeNode(directory: Directory('/tmp/unused'), name: 'Studio', onPairRequest: (_) async => false,
+        onClipboard: (_) async {}, onActivity: (_) {}, onChanged: () {});
+      c.node!.peers['device'] = Peer(id: 'device', name: mobile ? 'Studio' : 'Galaxy A34',
+        host: '127.0.0.1', port: 1, fingerprint: '', incomingToken: '', outgoingToken: '')..online = true;
+      final incoming = Activity('Файл получен', 'От ${c.selectedPeer!.name}',
+          name: 'Побережье (1).jpg', path: File('test/fixtures/coast.jpg').absolute.path,
+          size: 2105648, kind: 'download');
+      c.record(Activity('Файл получен', 'От Планшет',
+          name: 'Расписание на неделю.pdf', path: '/tmp/schedule.pdf', size: 125010, kind: 'download'));
+      c.record(Activity('Отправлено', 'На ${c.selectedPeer!.name} · 4,2 МБ', name: 'Проект.zip', kind: 'upload'));
+      c.record(incoming);
+      final key = GlobalKey();
+      await tester.binding.setSurfaceSize(size);
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(RepaintBoundary(key: key, child: LinkInDropApp(controller: c, start: false)));
+      await tester.pumpAndSettle();
+      final reveal = find.byKey(const ValueKey('reveal-received-file'));
+      expect(reveal, findsNWidgets(2));
+      expect(find.byKey(const ValueKey('open-received-file')), findsNWidgets(2));
+      if (mobile) {
+        await tester.ensureVisible(reveal.first);
+        await tester.pumpAndSettle();
+      }
+      await capture(tester, key, mobile ? 'home-mobile' : 'home-desktop');
+      await tester.tap(reveal.first);
+      await tester.pump();
+      expect(c.revealed, same(incoming));
+      expect(find.byType(AlertDialog), findsNothing);
+      final sent = find.byKey(const ValueKey('history-sent'));
+      await tester.ensureVisible(sent);
+      await tester.tap(sent);
+      await tester.pumpAndSettle();
+      expect(reveal, findsNothing);
+      expect(find.text('Проект.zip'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('history-received')));
+      await tester.pumpAndSettle();
+      expect(reveal, findsNWidgets(2));
+      expect(find.text('Проект.zip'), findsNothing);
+      await tester.tap(mobile ? find.byType(NavigationDestination).at(1) : find.byKey(const ValueKey('nav-1')));
+      await tester.pumpAndSettle();
+      final search = find.byKey(const ValueKey('received-search'));
+      await tester.ensureVisible(search);
+      await tester.enterText(search, 'пЛаншет');
+      await tester.pumpAndSettle();
+      expect(reveal, findsOneWidget);
+      expect(find.text('Расписание на неделю.pdf'), findsOneWidget);
+      await tester.enterText(search, 'ничего');
+      await tester.pumpAndSettle();
+      expect(find.text('Совпадений нет'), findsOneWidget);
+      await tester.tap(find.byTooltip('Сбросить поиск'));
+      await tester.pumpAndSettle();
+      expect(reveal, findsNWidgets(2));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      c.dispose();
+    });
+  }
+
   testWidgets('manual clipboard sends immediately while Text opens the editor', (tester) async {
     final c = _MobileController()..loading = false..languagePreference = 'ru'..themePreference = 'dark';
     c.node = BridgeNode(directory: Directory('/tmp/unused'), name: 'A34', onPairRequest: (_) async => false,
@@ -110,6 +251,7 @@ void main() {
     expect(find.byType(TextField), findsOneWidget);
     await capture(tester, key, 'android-text');
     await tester.tap(find.text('Отмена'));
+    await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();
     c.themePreference = 'light';
     c.record(Activity('Файл получен', 'CRNEBRIS · 8,2 МБ', name: 'lake.jpg', path: File('test/fixtures/coast.jpg').absolute.path, kind: 'download'));

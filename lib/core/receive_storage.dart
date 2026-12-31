@@ -126,12 +126,16 @@ class ReceiveStorage {
     if (await FileSystemEntity.type(source.path, followLinks: false) != FileSystemEntityType.file || await source.resolveSymbolicLinks() != source.path) throw const FileSystemException('Unsafe source');
     final size = await source.length();
     var location = source.path;
+    String? folderUri;
+    String? documentName;
     var skipped = false;
     final root = destination ?? inbox.path;
     if (root.startsWith('content://')) {
       final result = await channel.invokeMapMethod<String, dynamic>('exportReceived', {
         'tree': root, 'source': source.path, 'relative': portablePath(relative), 'policy': conflict, 'digest': digest});
       location = result!['location'] as String;
+      folderUri = result['parent'] as String?;
+      documentName = result['name'] as String?;
       skipped = result['skipped'] == true;
     } else {
       final folder = Directory(root);
@@ -166,7 +170,9 @@ class ReceiveStorage {
         location = target.path;
       }
     }
-    final receipt = <String, dynamic>{'peer': peer, 'id': id, 'name': p.basename(relative), 'relative': relative,
+    final name = location.startsWith('content://') ? documentName ?? p.posix.basename(relative) : p.basename(location);
+    final receipt = <String, dynamic>{'peer': peer, 'id': id, 'name': name, 'relative': relative,
+      'receivedAt': DateTime.now().toUtc().toIso8601String(), if (folderUri != null) 'parent': folderUri,
       'size': size, 'sha256': digest, 'location': location, 'skipped': skipped};
     receipts[token] = receipt;
     try { await _save(); } catch (_) { receipts.remove(token); rethrow; }

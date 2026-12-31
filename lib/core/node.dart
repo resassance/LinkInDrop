@@ -47,7 +47,9 @@ class BridgeNode {
   int _incomingUploadRequests = 0;
   final Map<String, DateTime> _pairAttempts = {};
   List<String> _localAddresses = [];
-  final Map<String, Future<void>> _routeChecks = {};
+  final Map<Peer, ({String target, Future<void> check})> _routeChecks = {};
+  int _routeVersion = 0;
+  Future<void> _relayChanges = Future.value();
   late Identity identity;
   late SharedFiles sharedFiles;
   late SharedFolders sharedFolders;
@@ -82,12 +84,14 @@ class BridgeNode {
   final Map<HttpClient, RelayDialer> _dialers = {};
   RelayHost? relayHost;
   String? relayUrl;
+  String? _localRelay;
   String? relayRoom;
   HttpClient? _outgoingTransfer;
   bool _transferCancelled = false;
   Future<void> _saveQueue = Future.value();
   int get port => _server?.port ?? preferredPort;
   bool get running => _server != null;
+  bool get hasInvite => _inviteSecret != null && _inviteExpiry!.isAfter(DateTime.now());
   Directory get inbox => Directory(p.join(directory.path, 'inbox'));
 
   Future<void> start({String? destination, String conflictPolicy = "rename", bool sortReceived = false}) async {
@@ -122,7 +126,9 @@ class BridgeNode {
       savedPort >= 1 && savedPort <= 65535 ? savedPort : preferredPort;
     await _listen(listenPort);
     if (discoveryEnabled) await _startDiscovery();
-    _healthTimer = Timer.periodic(const Duration(seconds: 5), (_) => unawaited(checkPeers()));
+    _healthTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (transferName == null) unawaited(checkPeers());
+    });
     onChanged();
   }
 
@@ -156,10 +162,17 @@ class BridgeNode {
   List<String> preferredAddresses = [];
 
   Future<List<String>> addresses() async {
-    final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv4,
-      includeLoopback: false);
-    return [...preferredAddresses, ...interfaces.expand((i) => i.addresses).map((a) => a.address)]
-      .where(isConnectionHost).toSet().toList();
+    final hosts = preferredAddresses.where(isConnectionHost).toSet();
+    try {
+      final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv4, includeLoopback: false)
+          .timeout(const Duration(seconds: 3), onTimeout: () => []);
+      hosts.addAll(interfaces.expand((i) => i.addresses).map((a) => a.address).where(isConnectionHost));
+    } on SocketException {
+      return hosts.toList();
+    } on OSError {
+      return hosts.toList();
+    }
+    return hosts.toList();
   }
 
   Future<void> networkChanged(List<String> preferred) {
@@ -180,27 +193,74 @@ class BridgeNode {
     _discovery = null;
     if (discoveryEnabled) await _startDiscovery();
     _localAddresses = await addresses();
-    if (relayUrl != null) await configureRelay(relayUrl);
+    if (relayUrl != null) await configureRelay(relayUrl, localUrl: _localRelay, waitForConnection: false);
     _announce();
     await checkPeers();
     onChanged();
   }
 
-  Future<void> configureRelay(String? address) async {
-    if (address != null && !validRelayUrl(address)) throw FormatException(localizeMessage("Нужен адрес wss:// сервера"));
-    await relayHost?.close();
-    relayHost = null;
-    if (address != null && relayRoom == null) {
+  String _privateRoom(String token) {
+    final digest = Hmac(sha256, utf8.encode(token)).convert(utf8.encode('LinkInDrop/relay/v1'));
+    return base64Url.encode(digest.bytes).replaceAll('=', '');
+  }
+
+  Future<void> configureRelay(String? address, {String? localUrl, bool waitForConnection = true}) {
+    return _relayChanges = _relayChanges.catchError((Object _) {}).then((_) async {
+      if (_stopping || !running) return;
+      if (address != null && !validRelayUrl(address)) throw FormatException(localizeMessage("Нужен адрес wss:// сервера"));
+      if (localUrl != null && (!validRelayUrl(localUrl) || Uri.parse(localUrl).host != '127.0.0.1')) {
+        throw ArgumentError('Expected a loopback bridge');
+      }
+      final previous = relayHost;
+      final changed = !sameRelay(relayUrl, address);
+      relayUrl = null;
+      _localRelay = localUrl;
+      _routeVersion++;
+      _routeChecks.clear();
+      if (changed) {
+        for (final entry in _dialers.entries.toList()) {
+          entry.key.close(force: true);
+          entry.value.close();
+        }
+        for (final peer in peers.values) {
+          if (peer.activeRelay) {
+            peer.activeRelay = false;
+            peer.activeHost = null;
+            peer.activePort = null;
+            peer.online = false;
+            peer.latencyMs = null;
+          }
+          if (sameRelay(address, peer.relayOffer)) {
+            peer.relayUrl = peer.relayOffer;
+            peer.relayRoom = peer.offeredRoom;
+            peer.relayOffer = null;
+            peer.offeredRoom = null;
+          }
+        }
+      }
+      relayHost = null;
+      await previous?.close();
+      if (_stopping) return;
+      if (address != null) await _startRelay(address, waitForConnection);
+      if (changed && peers.isNotEmpty) await savePeers();
+      if (!_stopping) onChanged();
+    });
+  }
+
+  Future<void> _startRelay(String address, bool waitForConnection) async {
+    if (relayRoom == null) {
       final file = File(p.join(directory.path, 'relay-room'));
-      relayRoom = await file.exists() ? (await file.readAsString()).trim() : randomToken();
+      final saved = await file.exists() ? (await file.readAsString()).trim() : '';
+      relayRoom = relayRoomPattern.hasMatch(saved) ? saved : randomToken();
       await file.writeAsString(relayRoom!, flush: true);
     }
+    if (_stopping) return;
     relayUrl = address;
-    if (address != null) {
-      relayHost = RelayHost(url: address, room: relayRoom!, localPort: port, changed: onChanged);
-      await relayHost!.start();
-    }
-    onChanged();
+    relayHost = RelayHost(url: _localRelay ?? address, room: relayRoom!, localPort: port,
+      routes: () => peers.values.map((peer) => _privateRoom(peer.incomingToken)),
+      changed: () { if (!_stopping) onChanged(); });
+    final ready = relayHost!.start();
+    if (waitForConnection) await ready;
   }
 
   Map<String, String> get _relayAdvertisement => {
@@ -208,25 +268,24 @@ class BridgeNode {
     'relayRoom': relayUrl == null ? '' : relayRoom!,
   };
 
-  bool _matchesConfiguredRelay(String address) {
-    final local = relayUrl;
-    if (local == null || !validRelayUrl(address)) return false;
-    final configured = Uri.parse(local);
-    final offered = Uri.parse(address);
-    final defaultPort = configured.scheme == 'wss' ? 443 : 80;
-    return offered.scheme == configured.scheme && offered.host == configured.host &&
-        (offered.hasPort ? offered.port : defaultPort) ==
-          (configured.hasPort ? configured.port : defaultPort);
-  }
-
   bool _updatePeerRelay(Peer peer, Object? offeredAddress, Object? offeredRoom) {
+    if (offeredAddress is String && offeredRoom is String &&
+        validRelayUrl(offeredAddress) && relayRoomPattern.hasMatch(offeredRoom) &&
+        !sameRelay(relayUrl, offeredAddress)) {
+      peer.relayOffer = offeredAddress;
+      peer.offeredRoom = offeredRoom;
+      return false;
+    }
     final (address, room) = switch ((offeredAddress, offeredRoom)) {
       ('', '') => (null, null),
       (final String address, final String room)
-          when _matchesConfiguredRelay(address) && RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(room) =>
+          when sameRelay(relayUrl, address) && relayRoomPattern.hasMatch(room) =>
         (address, room),
-      _ => (peer.relayUrl, peer.relayRoom),
+      _ => (null, ''),
     };
+    if (room == '') return false;
+    peer.relayOffer = null;
+    peer.offeredRoom = null;
     if (peer.relayUrl == address && peer.relayRoom == room) return false;
     peer.relayUrl = address;
     peer.relayRoom = room;
@@ -251,6 +310,7 @@ class BridgeNode {
   }
 
   Future<void> savePeers() {
+    relayHost?.updateRoutes();
     final content = jsonEncode(peers.values.map((peer) => peer.toJson()).toList());
     _saveQueue = _saveQueue.catchError((Object _) {}).then((_) async {
       final temporary = File(p.join(directory.path, 'peers.json.new'));
@@ -277,8 +337,14 @@ class BridgeNode {
     if (relay || (!direct && peer?.activeRelay == true)) {
       final address = relayAddress ?? peer?.relayUrl;
       final targetRoom = room ?? peer?.relayRoom;
-      if (address == null || targetRoom == null) throw const SocketException('No relay route');
-      final dialer = RelayDialer(address, targetRoom,
+      if (address == null || targetRoom == null || (!relay && !sameRelay(relayUrl, address))) {
+        throw const SocketException('No relay route');
+      }
+      final endpoint = sameRelay(relayUrl, address) ? _localRelay ?? address : address;
+      if (Uri.parse(endpoint).pathSegments.isNotEmpty) {
+        client.connectionTimeout = const Duration(seconds: 20);
+      }
+      final dialer = RelayDialer(endpoint, targetRoom,
         acceptCertificate: (certificate) => secureEquals(certificateFingerprint(certificate.pem), fingerprint));
       _dialers[client] = dialer;
       client.connectionFactory = dialer.connect;
@@ -327,22 +393,52 @@ class BridgeNode {
     }
   }
 
-  Future<T> _firstSuccess<T>(Iterable<Future<T> Function()> attempts) async {
+  Future<T> _firstSuccess<T>(Iterable<Future<T> Function()> attempts,
+      {Future<T> Function()? fallback}) {
     final tasks = attempts.toList();
-    if (tasks.isEmpty) throw const SocketException('No connection addresses');
     final result = Completer<T>();
     var remaining = tasks.length;
-    for (final attempt in tasks) {
-      unawaited(() async {
-        try {
-          final value = await attempt();
-          if (!result.isCompleted) result.complete(value);
-        } catch (error, stack) {
-          remaining--;
-          if (remaining == 0 && !result.isCompleted) result.completeError(error, stack);
+    Timer? delay;
+    Object? bestError;
+    Future<void> run(Future<T> Function() attempt) async {
+      try {
+        final value = await attempt();
+        if (!result.isCompleted) {
+          delay?.cancel();
+          result.complete(value);
         }
-      }());
+      } catch (error, stack) {
+        if (result.isCompleted) return;
+        if (bestError == null || error is HandshakeException || error is RemoteFailure ||
+            (error is RelayUnavailable && bestError is! HandshakeException)) {
+          bestError = error;
+        }
+        if (--remaining != 0) return;
+        delay?.cancel();
+        final next = fallback;
+        fallback = null;
+        if (next == null) {
+          result.completeError(bestError!, stack);
+        } else {
+          remaining++;
+          unawaited(run(next));
+        }
+      }
     }
+    if (tasks.isEmpty) {
+      if (fallback == null) throw const SocketException('No connection addresses');
+      return fallback!();
+    }
+    if (fallback != null) {
+      delay = Timer(const Duration(milliseconds: 300), () {
+        final next = fallback;
+        fallback = null;
+        if (next == null || result.isCompleted) return;
+        remaining++;
+        unawaited(run(next));
+      });
+    }
+    for (final task in tasks) { unawaited(run(task)); }
     return result.future;
   }
 
@@ -356,15 +452,23 @@ class BridgeNode {
           timeout: const Duration(seconds: 5), acceptedStatuses: const {200, 401});
         return host;
       }).toList();
-      if (invite.relayUrl != null && invite.relayRoom != null) {
-        attempts.add(() async {
+      Future<String> relay() async {
+        try {
           await _jsonRequest(host: '127.0.0.1', port: invite.port, fingerprint: invite.fingerprint,
             endpoint: '/ping', acceptedStatuses: const {200, 401}, relay: true,
-            relayAddress: invite.relayUrl, room: invite.relayRoom, timeout: const Duration(seconds: 12));
+            relayAddress: invite.relayUrl, room: invite.relayRoom, timeout: const Duration(seconds: 22));
           return '@relay';
-        });
+        } on RelayUnavailable {
+          rethrow;
+        } on SocketException {
+          throw RelayUnavailable(null);
+        } on TimeoutException {
+          throw RelayUnavailable(null);
+        }
       }
-      return await _firstSuccess(attempts);
+      return await _firstSuccess(attempts, fallback: invite.relayUrl != null && invite.relayRoom != null ? relay : null);
+    } on RelayUnavailable catch (error) {
+      throw ConnectionFailure(ConnectionFailureKind.bridge, Uri.parse(invite.relayUrl!).host, error.message);
     } on SocketException catch (error) {
       throw describePairingFailure(error, '${invite.host}:${invite.port}', waitingForApproval: false);
     } on HandshakeException catch (error) {
@@ -376,14 +480,35 @@ class BridgeNode {
 
   Future<void> pair(PairInvite invite, {void Function(String)? onStage}) async {
     if (invite.id == identity.id) throw StateError(localizeMessage("Это ваше устройство"));
-    final target = '${invite.host}:${invite.port}';
+    final target = invite.relayUrl == null ? '${invite.host}:${invite.port}' : invite.name;
     onStage?.call(localizeMessage("Проверка соединения с {0}", [target]));
     final host = await _probeInviteRoute(invite);
+    final known = peers[invite.id];
+    if (known != null && known.fingerprint == invite.fingerprint && invite.relayUrl != null) {
+      try {
+        final viaRelay = host == '@relay';
+        final result = await _jsonRequest(host: viaRelay ? '127.0.0.1' : host, port: invite.port,
+          fingerprint: known.fingerprint, token: known.outgoingToken, endpoint: '/ping',
+          direct: !viaRelay, relay: viaRelay, relayAddress: invite.relayUrl, room: invite.relayRoom);
+        if (result['id'] != known.id || peers[known.id] != known) throw const FormatException('Device identity mismatch');
+        if (!viaRelay) {
+          known.host = host;
+          known.port = invite.port;
+        }
+        await _useInviteRelay(invite, known);
+        onChanged();
+        return;
+      } on RemoteFailure catch (error) {
+        if (error.status != 401) rethrow;
+      }
+    }
     onStage?.call(localizeMessage("Подтвердите подключение на {0}", [invite.name]));
     try {
       await _completePair(PairInvite(id: invite.id, name: invite.name, host: host,
         port: invite.port, fingerprint: invite.fingerprint, secret: invite.secret,
         expiresAt: invite.expiresAt, hosts: invite.hosts, relayUrl: invite.relayUrl, relayRoom: invite.relayRoom));
+    } on RelayUnavailable catch (error) {
+      throw ConnectionFailure(ConnectionFailureKind.bridge, Uri.parse(invite.relayUrl!).host, error.message);
     } on SocketException catch (error) {
       throw describePairingFailure(error, target, waitingForApproval: false);
     } on HandshakeException catch (error) {
@@ -393,6 +518,15 @@ class BridgeNode {
     } on RemoteFailure catch (error) {
       throw describePairingFailure(error, target, waitingForApproval: true);
     }
+  }
+
+  Future<void> _useInviteRelay(PairInvite invite, Peer peer) async {
+    final url = invite.relayUrl;
+    if (url == null) return;
+    if (!sameRelay(relayUrl, url)) await configureRelay(url, waitForConnection: false);
+    _updatePeerRelay(peer, url, invite.relayRoom);
+    await savePeers();
+    try { await _connectPeer(peer); } catch (_) {}
   }
 
   Future<void> _completePair(PairInvite invite) async {
@@ -411,61 +545,89 @@ class BridgeNode {
         !RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(response['token'] as String)) {
       throw const FormatException('Invalid pairing response');
     }
-    peers[invite.id] = Peer(id: invite.id, name: invite.name, host: invite.host == '@relay' ? '127.0.0.1' : invite.host,
+    final peer = Peer(id: invite.id, name: invite.name, host: invite.host == '@relay' ? '127.0.0.1' : invite.host,
       port: invite.port, fingerprint: invite.fingerprint,
       incomingToken: localToken, outgoingToken: response['token'] as String,
-      additionalHosts: connectionHosts(response['hosts']), relayUrl: invite.relayUrl, relayRoom: invite.relayRoom)
-      ..activeRelay = (invite.host == '@relay')..online = true;
-    await savePeers();
+      additionalHosts: connectionHosts(response['hosts']))..online = true;
+    peers[invite.id] = peer;
+    if (invite.relayUrl != null) {
+      await _useInviteRelay(invite, peer);
+    } else {
+      await savePeers();
+    }
     onActivity(Activity(localizeMessage("Устройство подключено"), invite.name));
     onChanged();
   }
 
   Future<void> checkPeers() async {
-    if (_checking || !running) return;
+    if (_checking || !running || _stopping) return;
     _checking = true;
     try {
       try { _localAddresses = await addresses(); } catch (_) {}
+      final version = _routeVersion;
       await Future.wait(peers.values.toList().map((peer) async {
         try {
           await _connectPeer(peer);
           peer.online = true;
         } catch (error) {
+          if (version != _routeVersion || _stopping) return;
           peer.connectionFailure = error is HandshakeException ? 'certificate' : error is TimeoutException ? 'timeout' : error is RemoteFailure ? 'authorization' : 'unreachable';
           peer.online = false;
         }
       }));
-      onChanged();
+      if (!_stopping) onChanged();
     } finally {
       _checking = false;
     }
   }
 
   Future<void> _connectPeer(Peer peer) {
-    return _routeChecks.putIfAbsent(peer.id, () => _findRoute(peer).whenComplete(
-      () { _routeChecks.remove(peer.id); }));
+    final target = '${peer.host}:${peer.port}/${peer.remoteHost}:${peer.remotePort}';
+    final pending = _routeChecks[peer];
+    if (pending != null) {
+      if (pending.target == target) return pending.check;
+      return pending.check.catchError((Object _) {}).then((_) => _connectPeer(peer));
+    }
+    final version = _routeVersion;
+    final check = _findRoute(peer, version).whenComplete(() {
+      if (_routeVersion == version) _routeChecks.remove(peer);
+    });
+    _routeChecks[peer] = (target: target, check: check);
+    return check;
   }
 
-  Future<void> _findRoute(Peer peer) async {
-    final candidates = <(String, int)>{
-      if (peer.relayUrl != null && peer.relayRoom != null) ('@relay', peer.port),
-      if (peer.remoteHost != null) (peer.remoteHost!, peer.remotePort ?? peer.port),
-      (peer.host, peer.port),
-      for (final host in peer.additionalHosts) (host, peer.port),
-    }.take(10).toList();
+  Future<void> _findRoute(Peer peer, int version) async {
+    void checkCurrent() {
+      if (!running || _stopping || version != _routeVersion || peers[peer.id] != peer) {
+        throw const SocketException('Connection changed');
+      }
+    }
+    final url = relayUrl;
+    Future<((String, int), Map<String, dynamic>, int)> probe((String, int) route) async {
+      checkCurrent();
+      final watch = Stopwatch()..start();
+      final relay = route.$1 == '@relay';
+      final room = !relay ? null : sameRelay(url, peer.relayUrl) && peer.relayRoom != null
+          ? peer.relayRoom! : _privateRoom(peer.outgoingToken);
+      final result = await _jsonRequest(host: relay ? '127.0.0.1' : route.$1, port: route.$2,
+        direct: !relay, relay: relay, relayAddress: url, room: room,
+        fingerprint: peer.fingerprint, endpoint: '/ping', token: peer.outgoingToken,
+        timeout: Duration(seconds: relay ? 12 : 4));
+      if (result['id'] != peer.id) throw const FormatException('Device identity mismatch');
+      return (route, result, watch.elapsedMilliseconds);
+    }
     for (var round = 0; round < 2; round++) {
-      if (!running || peers[peer.id] != peer) throw StateError(localizeMessage("Устройство отключено"));
+      checkCurrent();
+      final candidates = <(String, int)>{
+        if (peer.remoteHost != null) (peer.remoteHost!, peer.remotePort ?? peer.port),
+        (peer.host, peer.port),
+        for (final host in peer.additionalHosts) (host, peer.port),
+      }.take(10);
       try {
-        final route = await _firstSuccess(candidates.map((route) => () async {
-          final watch = Stopwatch()..start();
-          final result = await _jsonRequest(host: route.$1 == '@relay' ? '127.0.0.1' : route.$1, port: route.$2,
-            direct: route.$1 != '@relay', relay: route.$1 == '@relay', relayAddress: peer.relayUrl, room: peer.relayRoom,
-            fingerprint: peer.fingerprint, endpoint: '/ping', token: peer.outgoingToken,
-            timeout: Duration(seconds: route.$1 == '@relay' ? 12 : 4));
-          if (result['id'] != peer.id) throw const FormatException('Device identity mismatch');
-          return (route, result, watch.elapsedMilliseconds);
-        }));
-        if (peers[peer.id] != peer || !running) throw StateError(localizeMessage("Устройство отключено"));
+        final route = await _firstSuccess(candidates.map((route) => () => probe(route)),
+          fallback: url == null ? null : () => probe(('@relay', peer.port)));
+        checkCurrent();
+        peer.online = true;
         peer.latencyMs = route.$3;
         peer.connectionFailure = null;
         peer.activeRelay = route.$1.$1 == '@relay';
@@ -489,10 +651,11 @@ class BridgeNode {
   }
 
   Future<Map<String, dynamic>> _pairedRequest(Peer peer, String endpoint,
-      {Map<String, dynamic>? body, Map<String, String>? query}) async {
+      {Map<String, dynamic>? body, Map<String, String>? query, bool Function()? isCurrent}) async {
     for (var attempt = 0; ; attempt++) {
-      await _connectPeer(peer);
       try {
+        await _connectPeer(peer);
+        if (isCurrent != null && !isCurrent()) return {};
         return await _jsonRequest(host: peer.connectionHost, port: peer.connectionPort,
           fingerprint: peer.fingerprint, endpoint: endpoint,
           token: peer.outgoingToken, body: body, query: query,
@@ -505,19 +668,22 @@ class BridgeNode {
     }
   }
 
-  Future<void> sendClipboard(ClipboardPayload payload, {Peer? target}) async {
+  Future<void> sendClipboard(ClipboardPayload payload, {Peer? target, bool Function()? isCurrent}) async {
     final targets = target == null ? peers.values.where((p) => p.clipboardEnabled).toList() : [target];
     if (targets.isEmpty) throw StateError(localizeMessage("Нет подключённых устройств"));
     var delivered = 0;
     await Future.wait(targets.map((peer) async {
       try {
-        await _pairedRequest(peer, '/clipboard', body: payload.toJson());
+        await _pairedRequest(peer, '/clipboard', body: payload.toJson(), isCurrent: isCurrent);
         delivered++;
+      } on RemoteFailure {
+        if (target != null) rethrow;
       } catch (_) {
         peer.online = false;
       }
     }));
     onChanged();
+    if (isCurrent != null && !isCurrent()) return;
     if (delivered == 0) throw StateError(localizeMessage("Не удалось передать буфер"));
     onActivity(Activity(localizeMessage("Буфер отправлен"),
       localizeMessage("{0} · устройств: {1}", [payload.type == 'png' ? localizeMessage("Изображение") : localizeMessage("Текст"), delivered]), kind: 'clipboard'));
@@ -529,13 +695,16 @@ class BridgeNode {
     final length = await file.length();
     if (length > maxFileBytes) throw StateError(localizeMessage("Лимит файла — 8 ТБ"));
     final name = safeFilename(filename ?? p.basename(path));
-    final client = _client(peer.fingerprint);
-    _outgoingTransfer = client;
+    HttpClient? client;
+    _transferCancelled = false;
     transferName = name;
     transferProgress = 0;
     onChanged();
     try {
       await _connectPeer(peer);
+      if (_transferCancelled) throw const TransferStopped();
+      client = _client(peer.fingerprint);
+      _outgoingTransfer = client;
       final request = await client.postUrl(Uri(scheme: 'https', host: peer.connectionHost,
         port: peer.connectionPort, path: '/file')).timeout(const Duration(seconds: 15));
       request.followRedirects = false;
@@ -556,7 +725,7 @@ class BridgeNode {
       if (response.statusCode != 200) throw HttpException(localizeMessage("Передача отклонена ({0})", [response.statusCode]));
       onActivity(Activity(localizeMessage("Файл отправлен"), '$name → ${peer.name}', thumbnailPath: path, name: name, kind: 'upload'));
     } finally {
-      client.close(force: true);
+      client?.close(force: true);
       _clients.remove(client);
       _dialers.remove(client)?.close();
       _outgoingTransfer = null;
@@ -708,7 +877,7 @@ class BridgeNode {
       final digest = meta['digest'] as String;
       if (expectedDigest != null && digest != expectedDigest) throw const FormatException('Backup checksum mismatch');
       final receipt = await received.deliver(peer.id, id, output, relative ?? entry.name, digest);
-      onActivity(Activity(receipt['skipped'] == true ? localizeMessage("Файл пропущен") : localizeMessage("Файл получен"), '${entry.name} · ${peer.name}', path: receipt['location'] as String, name: (receipt['name'] as String?) ?? receipt['location'] as String, kind: 'download'));
+      onActivity(Activity.received(receipt, peer.name));
     }
     if (meta['done'] == true && await output.exists()) { await deliverCompleted(); return; }
     if (meta['finalizing'] == true && await output.exists()) {
@@ -732,11 +901,20 @@ class BridgeNode {
     transferProgress = 0;
     onChanged();
     HttpClient? client;
+    (bool, String?, String?)? clientRoute;
     try {
       var resets = 0;
       while (true) {
         if (_transferCancelled) throw const TransferStopped();
         await _connectPeer(peer);
+        final route = (peer.activeRelay, peer.relayUrl, peer.relayRoom);
+        if (client != null && clientRoute != route) {
+          client.close(force: true);
+          _clients.remove(client);
+          _dialers.remove(client)?.close();
+          client = null;
+        }
+        clientRoute = route;
         client ??= _client(peer.fingerprint);
         _outgoingTransfer = client;
         final request = await client.getUrl(Uri(scheme: 'https', host: peer.connectionHost,
@@ -823,7 +1001,7 @@ class BridgeNode {
       meta.remove('finalizing');
       await save();
       final receipt = await received.deliver(peer.id, id, destination, relative ?? entry.name, meta['digest'] as String);
-      onActivity(Activity(receipt['skipped'] == true ? localizeMessage("Файл пропущен") : localizeMessage("Файл получен"), '${entry.name} · ${peer.name}', path: receipt['location'] as String, name: (receipt['name'] as String?) ?? receipt['location'] as String, kind: 'download'));
+      onActivity(Activity.received(receipt, peer.name));
     } finally {
       client?.close(force: true);
       if (client != null) _clients.remove(client);
@@ -1099,9 +1277,8 @@ class BridgeNode {
         host: remote, port: body['port'] as int,
         fingerprint: body['fingerprint'] as String,
         incomingToken: token, outgoingToken: body['token'] as String,
-        additionalHosts: connectionHosts(body['hosts']),
-        relayUrl: body['relayUrl'] is String && validRelayUrl(body['relayUrl'] as String) ? body['relayUrl'] as String : null,
-        relayRoom: body['relayRoom'] is String && RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(body['relayRoom'] as String) ? body['relayRoom'] as String : null)..online = true;
+        additionalHosts: connectionHosts(body['hosts']))..online = true;
+      _updatePeerRelay(peer, body['relayUrl'], body['relayRoom']);
       peers[peer.id] = peer;
       await savePeers();
       cancelInvite();
@@ -1208,7 +1385,7 @@ class BridgeNode {
         final completed = path == null ? await uploads.completedFile(peer.id, parts[1]) : File(path);
         final metadata = await uploads.metadata(peer.id, parts[1]);
         receipt = await received.deliver(peer.id, parts[1], completed, metadata['relative'] as String? ?? metadata['name'] as String, result['sha256'] as String);
-        onActivity(Activity(receipt['skipped'] == true ? localizeMessage("Файл пропущен") : localizeMessage("Файл получен"), '${receipt['name']} · ${peer.name}', path: receipt['location'] as String, name: (receipt['name'] as String?) ?? receipt['location'] as String, kind: 'download'));
+        onActivity(Activity.received(receipt, peer.name));
       }
       result['receipt'] = token;
       result['skipped'] = receipt['skipped'];
@@ -1320,7 +1497,7 @@ class BridgeNode {
       await temporary.rename(output.path);
       final digest = (await sha256.bind(output.openRead()).first).toString();
       final receipt = await this.received.deliver(peer.id, id, output, name, digest);
-      onActivity(Activity(receipt['skipped'] == true ? localizeMessage("Файл пропущен") : localizeMessage("Файл получен"), '$name · ${peer.name}', path: receipt['location'] as String, name: (receipt['name'] as String?) ?? receipt['location'] as String, kind: 'download'));
+      onActivity(Activity.received(receipt, peer.name));
       _respond(request, 200, {'ok': true, 'bytes': received});
     } catch (_) {
       try { await sink.close(); } catch (_) {}
@@ -1370,10 +1547,14 @@ class BridgeNode {
     try {
       final result = await _jsonRequest(host: host, port: port, fingerprint: peer.fingerprint,
         endpoint: '/ping', token: peer.outgoingToken, direct: true);
-      if (result['id'] != peer.id || !peers.containsKey(peer.id)) return;
+      if (result['id'] != peer.id || peers[peer.id] != peer) return;
       peer.host = host;
       peer.port = port;
+      peer.activeHost = host;
+      peer.activePort = port;
+      peer.activeRelay = false;
       peer.online = true;
+      _updatePeerRelay(peer, result['relayUrl'], result['relayRoom']);
       await savePeers();
       onChanged();
     } catch (_) {}
@@ -1389,12 +1570,14 @@ class BridgeNode {
 
   Future<void> stop() async {
     _stopping = true;
+    _healthTimer?.cancel();
+    _routeVersion++;
+    await _relayChanges.catchError((Object _) {});
     await _networkChanges.catchError((Object _) {});
     await relayHost?.close();
     relayHost = null;
     for (final dialer in _dialers.values.toList()) { dialer.close(); }
     _dialers.clear();
-    _healthTimer?.cancel();
     _discoveryTimer?.cancel();
     _discovery?.close();
     for (final client in _clients.toList()) { client.close(force: true); }

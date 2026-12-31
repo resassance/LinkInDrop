@@ -123,7 +123,7 @@ Section
   SetOutPath "$INSTDIR\app"
   ReadRegStr $PreviousRun HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LinkInDrop"
   ${If} $PreviousRun != ""
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LinkInDrop" "$INSTDIR\app\LinkInDrop.exe"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LinkInDrop" '"$INSTDIR\app\LinkInDrop.exe" --autostart'
   ${EndIf}
   ClearErrors
   Exec '"$INSTDIR\app\LinkInDrop.exe"'
@@ -188,6 +188,7 @@ Section "Uninstall"
   uninstall_shortcuts:
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LinkInDrop"
   ${If} $0 == "$INSTDIR\app\LinkInDrop.exe"
+  ${OrIf} $0 == '"$INSTDIR\app\LinkInDrop.exe" --autostart'
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LinkInDrop"
   ${EndIf}
   Delete "$SMPROGRAMS\LinkInDrop.lnk"

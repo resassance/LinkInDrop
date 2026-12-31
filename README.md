@@ -17,9 +17,9 @@
   <img src="https://img.shields.io/badge/Node.js-22+-5FA04E?logo=nodedotjs&logoColor=white" alt="Node.js 22 or later">
 </p>
 
-LinkInDrop connects Android, Windows and Linux devices for file transfers and a shared clipboard. Pair once, select a recipient, review your files and send. Connect over your local network, a private VPN linking your devices, or an optional self-hosted relay for remote access.
+LinkInDrop connects Android, Windows and Linux devices for file transfers and a shared clipboard. Pair once, select a recipient, review your files and send. Connect over your local network, a private VPN linking your devices, or an optional internet bridge.
 
-**Version 1.0.2.** Install the current version on each device. You can update an existing LinkInDrop installation without removing it; saved settings and paired devices are kept. Both devices must be running for transfers and remote browsing.
+**Version 1.0.3.** Install the current version on each device. You can update an existing LinkInDrop installation without removing it; saved settings and paired devices are kept. Both devices must be running for transfers and remote browsing.
 
 ### First transfer: PC → Android
 
@@ -44,11 +44,11 @@ LinkInDrop connects Android, Windows and Linux devices for file transfers and a 
 | --- | --- |
 | Files and folders | Add files with a picker, desktop drag-and-drop or Android Share. Review photo thumbnails and documents before sending. |
 | Remote file browser | Browse explicitly shared files and folders on paired devices. Search, preview, download and save favorite folders. |
-| Shared clipboard | Send text and images. Automatic exchange is optional and configurable. |
+| Shared clipboard | Sync text and images from the system tray. After a disconnect, auto-sync keeps the latest copy in memory for up to one minute and retries on reconnect. You can turn auto-sync off. |
 | Transfer queue | Pause, resume, retry and prioritize transfers. Show progress, speed and estimated time; resume verified blocks. |
-| Received files | Open the destination quickly and optionally sort loose files into type-based folders. Transferred folder trees stay intact. |
+| Received files | Open a file or show it in its folder from Home. Search by filename or sender and optionally sort loose files by type. Transferred folder trees stay intact. |
 | Photo backup | Copy photos with their original names and folder tree, including separate copies at different paths. Originals stay on the source device. |
-| Background operation | Use the desktop tray or enable Android's foreground service, battery exemption and optional boot recovery. |
+| Background operation | Start directly in the system tray at login. On Android, enable the foreground service, battery exemption and optional boot recovery. |
 | Appearance | Compact desktop/mobile navigation, light/dark/system themes and Russian/English/system language preferences. |
 
 ## Install
@@ -72,7 +72,7 @@ On Android, **Check for updates** downloads the APK when you approve. Allow Link
 ## Connect and transfer
 
 1. Open LinkInDrop on both devices and connect them to networks they can reach each other on.
-2. Choose **Add device**. Scan its QR code or enter its pairing code on the other device.
+2. Choose **Show QR code**. Scan its QR code or enter its pairing code on the other device.
 3. Approve the request. Invitations expire after five minutes.
 4. Select a recipient, add files or a folder, review the selection and press **Transfer**.
 5. For browsing, enable sharing on the source device and choose the files or folders to expose. Open **Device files** from the other device.
@@ -87,9 +87,17 @@ Backups made by earlier versions remain in their existing folders. The next back
 
 ## Remote access and VPN
 
-For internet access, configure the same self-hosted relay on your devices, or connect them through a private network such as Tailscale and set the remote address. See [relay deployment](relay_server/README.md). LinkInDrop does not include a hosted relay service.
+LinkInDrop tries the direct connection first. If it is unavailable, the app switches to a bridge and switches back when the direct route returns. The recipient shows the active route and latency. Keep LinkInDrop running on both devices.
 
-For already paired devices, open **Set up access without VPN** on each device and set the same `wss://…` address. Once both devices connect to the relay, keep them reachable to each other for a few seconds so they can exchange routes. If the devices are already on separate networks and cannot connect, configure the relay, share a fresh pairing code, and approve pairing.
+**Temporary bridge without a server**
+
+1. Open LinkInDrop on Linux or Windows. Desktop packages built from this revision include [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/). Install it separately if running an unpackaged build.
+2. Select **Devices → Internet bridge → Start and show QR**. Wait for the bridge to be ready.
+3. On the other device scan the QR code or select **Enter code** and paste the invitation. Check the displayed domain and approve only your own devices. Invitations last five minutes.
+
+[Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) are for testing. The address changes each time the tunnel starts. Both networks must be able to reach Cloudflare. **Stop temporary bridge** restores the previous setting. Exiting LinkInDrop on the host closes the tunnel. Minimizing to the tray keeps it running.
+
+**For a stable address**, [deploy a bridge on Render or your own server](relay_server/README.md). Enter its domain, HTTPS or WSS link once. Invitations include the address. Already paired devices on the same network can accept a bridge suggestion without typing an address. On separate networks, share a new code or configure the same updated server on both devices. Existing permissions are preserved. Use **Turn off bridge** to disable it. For a private VPN such as Tailscale you can still specify the remote address in the device menu.
 
 **NekoBox on Android:** allow LAN bypass or exclude `dev.resassance.linkindrop` from VPN app routing. Optional direct Wi-Fi mode binds all LinkInDrop traffic to physical Wi-Fi/Ethernet while available, then returns to the system route. Other apps' routing stays unchanged. Android VPN lockdown or a VPN that forbids bypass can still block connections.
 

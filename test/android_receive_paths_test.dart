@@ -86,7 +86,8 @@ void main() {
       expect(arguments['tree'], tree);
       expect(arguments['relative'], 'Фото/photo.png');
       await source.copy(exported.path);
-      return {'location': 'content://test.documents/document/photo.png', 'skipped': false};
+      return {'location': 'content://test.documents/document/photo.png', 'parent': '$tree/document/images',
+        'name': 'photo (1).png', 'skipped': false};
     });
     try {
       await receiver.start(destination: tree, sortReceived: true); await sender.start();
@@ -98,6 +99,8 @@ void main() {
       expect(exports, hasLength(1));
       expect(await exported.readAsBytes(), bytes);
       expect(receiver.received.receipts.values.single['location'], 'content://test.documents/document/photo.png');
+      expect(receiver.received.receipts.values.single['parent'], '$tree/document/images');
+      expect(receiver.received.receipts.values.single['name'], 'photo (1).png');
     } finally {
       messenger.setMockMethodCallHandler(channel, null);
       await sender.stop(); await receiver.stop();

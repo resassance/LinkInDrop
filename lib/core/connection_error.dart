@@ -2,7 +2,7 @@ import '../l10n/messages.dart';
 import 'dart:async';
 import 'dart:io';
 
-enum ConnectionFailureKind { unreachable, certificate, approvalTimeout, rejected, expired, busy }
+enum ConnectionFailureKind { unreachable, bridge, certificate, approvalTimeout, rejected, expired, busy }
 
 class ConnectionFailure implements Exception {
   const ConnectionFailure(this.kind, this.target, this.details);
@@ -12,6 +12,8 @@ class ConnectionFailure implements Exception {
   final String details;
 
   String get message => switch (kind) {
+    ConnectionFailureKind.bridge =>
+      localizeMessage("Нет связи через {0}. Проверьте, что мост готов на другом устройстве. Если его перезапускали, запросите новый код.", [target]),
     ConnectionFailureKind.unreachable =>
       localizeMessage("Нет соединения с {0}. Проверьте адрес и порт в QR, VPN на обоих устройствах, Windows Firewall и доступ к сети.", [target]),
     ConnectionFailureKind.certificate =>

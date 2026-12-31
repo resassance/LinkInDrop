@@ -70,8 +70,9 @@ Future<bool> migrateAppImageAutostart(File entry, String command) async {
   }
   final previous = await entry.readAsString();
   final disabled = RegExp(
-    r'^(?:Hidden[ \t]*=[ \t]*true|X-GNOME-Autostart-enabled[ \t]*=[ \t]*false)[ \t]*\r?$',
+    r'^[ \t]*(?:Hidden[ \t]*=[ \t]*true|X-GNOME-Autostart-enabled[ \t]*=[ \t]*false)[ \t]*\r?$',
     multiLine: true,
+    caseSensitive: false,
   );
   if (disabled.hasMatch(previous)) return false;
   final owned = RegExp(

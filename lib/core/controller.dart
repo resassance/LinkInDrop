@@ -9,8 +9,11 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'clipboard_adapter.dart';
+import 'connection_error.dart';
 import 'models.dart';
 import 'node.dart';
+import 'quick_bridge.dart';
+import 'relay_transport.dart';
 import 'windows_network.dart';
 import 'android_folders.dart';
 import 'shared_folders.dart';
@@ -26,10 +29,11 @@ import 'file_preview.dart';
 import 'outgoing_history.dart';
 
 class BridgeController extends ChangeNotifier {
-  BridgeController({ClipboardAdapter? clipboard}) : clipboard = clipboard ?? ClipboardAdapter() {
+  BridgeController({ClipboardAdapter? clipboard, this.launchedAtStartup = false}) : clipboard = clipboard ?? ClipboardAdapter() {
     selection.addListener(notifyListeners);
   }
   final ClipboardAdapter clipboard;
+  final bool launchedAtStartup;
   final selection = SendSelection();
   final Map<String, String> gallerySources = {};
   String themePreference = 'system';
@@ -42,7 +46,16 @@ class BridgeController extends ChangeNotifier {
   PhotoBackup? backup;
   DesktopShell? desktop;
   bool closeToTray = true;
+  bool startMinimized = true;
   String? relayAddress;
+  QuickBridge? _quickBridge;
+  bool get hostingBridge => _quickBridge != null;
+  bool get temporaryRelay => relayAddress != null &&
+      Uri.parse(relayAddress!).host.endsWith('.trycloudflare.com');
+  bool get canHostBridge => !isAndroid && (Platform.isLinux || Platform.isWindows);
+  String? _savedRelay;
+  bool _closing = false;
+  Set<String> _onlinePeers = {};
   String? receiveDestination;
   String conflictPolicy = "rename";
   bool sortReceived = true;
@@ -68,8 +81,13 @@ class BridgeController extends ChangeNotifier {
   String? selectedPeerId;
   String? pairingStage;
   String? _lastDigest;
+  bool _clipboardPrimed = false;
   Timer? _clipboardTimer;
+  Timer? _clipboardDebounce;
   bool _polling = false;
+  bool _pollAgain = false;
+  final _pendingClipboard = <Peer, ClipboardPayload>{};
+  final _sendingClipboard = <Peer>{};
   Future<void> _clipboardQueue = Future.value();
   Future<bool> Function(String)? pairingApproval;
   Future<void> _settingsSaving = Future.value();
@@ -87,6 +105,15 @@ class BridgeController extends ChangeNotifier {
   void changed() => notifyListeners();
 
   void _nodeChanged() {
+    if (_closing) return;
+    if (_clipboardPrimed && !_hasClipboardPeers) _resetClipboard();
+    if (!loading && queue != null) {
+      final online = peers.where((peer) => peer.online).map((peer) => peer.id).toSet();
+      final returned = online.difference(_onlinePeers);
+      _onlinePeers = online;
+      for (final id in returned) { queue!.peerOnline(id); }
+      if (returned.isNotEmpty) unawaited(syncClipboard());
+    }
     notifyListeners();
     if (isAndroid && DateTime.now().difference(_lastNotification).inSeconds >= 1) {
       _lastNotification = DateTime.now();
@@ -115,7 +142,10 @@ class BridgeController extends ChangeNotifier {
         receiveFiles = data['receiveFiles'] as bool? ?? true;
         shareFiles = data['shareFiles'] as bool? ?? false;
         closeToTray = data['closeToTray'] as bool? ?? true;
-        relayAddress = data['relay'] as String?;
+        startMinimized = data['startMinimized'] as bool? ?? true;
+        if (data['relay'] case final String address when validRelayUrl(address)) {
+          relayAddress = _savedRelay = address;
+        }
         receiveDestination = data['receiveDestination'] as String?;
         conflictPolicy = data['conflictPolicy'] as String? ?? 'rename';
         sortReceived = data['sortReceived'] as bool? ?? true;
@@ -140,8 +170,10 @@ class BridgeController extends ChangeNotifier {
       node!.bytesPerSecond = speedLimit;
       node!.preferredAddresses = (localNetwork['addresses'] as List? ?? []).cast<String>();
       await node!.start(destination: receiveDestination, conflictPolicy: conflictPolicy, sortReceived: sortReceived);
-      if (relayAddress != null) unawaited(node!.configureRelay(relayAddress));
+      unawaited(syncClipboard());
+      if (relayAddress != null) await node!.configureRelay(relayAddress, waitForConnection: false);
       queue = TransferQueue(directory: directory!, execute: _executeJob,
+        peerAvailable: (id) => node!.peers[id]?.online != false,
         interrupt: () => node?.cancelTransfer(), completed: (job) async { await backup?.completed(job); await _rememberTransfer(job); await _cleanShared(job); },
         discard: (job) async {
           await node?.discardDownload(job.id);
@@ -160,34 +192,44 @@ class BridgeController extends ChangeNotifier {
         verifyCopy: (id, receipt, digest) => node!.verifyReceipt(node!.peers[id]!, receipt, digest));
       await backup!.load(queue!.jobs);
       if (Platform.isWindows || Platform.isLinux) {
-        desktop = DesktopShell(directory: directory!, hideOnClose: () => closeToTray, shutdown: shutdown);
-        try { await desktop!.start(); await desktop!.refreshLabels(languagePreference); } catch (error) { record(Activity(localizeMessage("Фоновый режим недоступен"), '$error', error: true)); }
+        desktop = DesktopShell(directory: directory!, hideOnClose: () => closeToTray,
+          shutdown: shutdown, onClipboardChanged: _clipboardChanged);
+        try {
+          await desktop!.start(launchedAtStartup: launchedAtStartup, startMinimized: startMinimized,
+            language: languagePreference);
+        } catch (error) {
+          try { await desktop!.show(); } catch (_) {}
+          record(Activity(localizeMessage("Фоновый режим недоступен"), '$error', error: true));
+        }
       }
       final delivered = node!.received.receipts.values.where((item) => item['skipped'] != true).toList().reversed.take(20);
       final recorded = <String>{};
       for (final item in delivered) {
         final location = item['location'] as String;
         if (!recorded.add(location)) continue;
-        activities.add(Activity(localizeMessage("Файл получен"), item['name'] as String, path: location));
+        activities.add(Activity.received(item, node!.peers[item['peer']]?.name));
       }
       final received = await node!.inbox.list().where((item) => item is File &&
         !p.basename(item.path).startsWith('.') && !recorded.contains(item.path)).cast<File>().toList();
       received.sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
       for (final file in received.take(activities.length >= 20 ? 0 : 20 - activities.length)) {
-        activities.add(Activity(localizeMessage("Файл получен"), p.basename(file.path).replaceFirst(RegExp(r'^[A-Za-z0-9_-]{11}_'), ''), path: file.path));
+        final name = p.basename(file.path).replaceFirst(RegExp(r'^[A-Za-z0-9_-]{11}_'), '');
+        activities.add(Activity(localizeMessage("Файл получен"), '', name: name, kind: 'download',
+          path: file.path, time: file.lastModifiedSync(), size: file.lengthSync()));
       }
       _outgoingHistory = OutgoingHistory(directory!);
       await _outgoingHistory.load(queue!.jobs.reversed, _peerName);
       final availableHistory = OutgoingHistory.limit - activities.length;
-      if (availableHistory > 0) activities.insertAll(0, _outgoingHistory.activities.take(availableHistory));
+      if (availableHistory > 0) activities.addAll(_outgoingHistory.activities.take(availableHistory));
+      activities.sort((a, b) => (b.time?.millisecondsSinceEpoch ?? 0).compareTo(a.time?.millisecondsSinceEpoch ?? 0));
       await queue!.setBackupEnabled(backup!.enabled);
       queue!.start();
       node!.clipboardReceivingEnabled = receiveClipboard;
       node!.receivingEnabled = receiveFiles;
       node!.fileSharingEnabled = shareFiles;
       _clipboardTimer = Timer.periodic(const Duration(milliseconds: 1200),
-        (_) => unawaited(_pollClipboard()));
-      await node!.checkPeers();
+        (_) => unawaited(syncClipboard()));
+      unawaited(node!.checkPeers());
       unawaited(backup?.scan());
       if (isAndroid) {
         platformChannel.setMethodCallHandler((call) async {
@@ -203,7 +245,7 @@ class BridgeController extends ChangeNotifier {
       startupError = '$error';
     } finally {
       loading = false;
-      notifyListeners();
+      _nodeChanged();
     }
   }
 
@@ -213,7 +255,7 @@ class BridgeController extends ChangeNotifier {
       'theme': themePreference, 'language': languagePreference,
       'name': deviceName, 'autoClipboard': autoClipboard,
       'receiveClipboard': receiveClipboard, 'receiveFiles': receiveFiles,
-      'shareFiles': shareFiles, 'closeToTray': closeToTray, 'relay': relayAddress,
+      'shareFiles': shareFiles, 'closeToTray': closeToTray, 'startMinimized': startMinimized, 'relay': _savedRelay,
       'receiveDestination': receiveDestination, 'conflictPolicy': conflictPolicy, 'speedLimit': speedLimit,
       'sortReceived': sortReceived, 'androidDirectWifi': androidDirectWifi,
       'androidBackground': androidBackground, 'androidBoot': androidBoot, 'recentPeers': recentPeers,
@@ -269,7 +311,11 @@ class BridgeController extends ChangeNotifier {
 
   Future<void> setSettings({bool? automatic, bool? clipboardReceiving, bool? filesReceiving,
     bool? fileSharing}) async {
-    if (automatic != null) autoClipboard = automatic;
+    if (automatic != null && autoClipboard != automatic) {
+      autoClipboard = automatic;
+      _resetClipboard();
+      if (automatic) unawaited(syncClipboard());
+    }
     if (clipboardReceiving != null) receiveClipboard = clipboardReceiving;
     if (filesReceiving != null) receiveFiles = filesReceiving;
     if (fileSharing != null) shareFiles = fileSharing;
@@ -305,13 +351,18 @@ class BridgeController extends ChangeNotifier {
 
   Future<void> pair(String code) async {
     final invite = PairInvite.parse(code);
-    if (relayAddress == null && invite.relayUrl != null) await setRelay(invite.relayUrl!);
     try {
       await node!.pair(invite, onStage: (stage) {
         pairingStage = stage;
         notifyListeners();
       });
       selectedPeerId = invite.id;
+      if (invite.relayUrl != null && !sameRelay(relayAddress, node!.relayUrl)) {
+        await _stopQuickBridge();
+        relayAddress = node!.relayUrl;
+        if (!temporaryRelay) _savedRelay = relayAddress;
+      }
+      await _saveSettings();
     } finally {
       pairingStage = null;
       notifyListeners();
@@ -327,11 +378,15 @@ class BridgeController extends ChangeNotifier {
 
   Future<void> setPeerClipboard(Peer peer, bool enabled) async {
     peer.clipboardEnabled = enabled;
+    if (!enabled) _pendingClipboard.remove(peer);
+    if (!_hasClipboardPeers) _resetClipboard();
+    if (enabled && !_clipboardPrimed) unawaited(syncClipboard());
     await node?.savePeers();
     notifyListeners();
   }
 
   Future<void> forget(Peer peer) async {
+    _pendingClipboard.remove(peer);
     if (queue != null) {
       for (final job in queue!.jobs.where((j) => j.peerId == peer.id).toList()) { await queue!.cancel(job); }
     }
@@ -339,6 +394,7 @@ class BridgeController extends ChangeNotifier {
     recentPeers.remove(peer.id); favorites.removeWhere((f) => f['peer'] == peer.id);
     await _saveSettings();
     await node?.forget(peer.id);
+    if (!_hasClipboardPeers) _resetClipboard();
     if (selectedPeerId == peer.id) selectedPeerId = null;
     notifyListeners();
   }
@@ -357,43 +413,112 @@ class BridgeController extends ChangeNotifier {
     return next;
   }
 
-  Future<void> _pollClipboard() async {
-    if (_polling || !autoClipboard || node == null ||
-        (isAndroid && !mobileActive) || onlineCount == 0) return;
+  bool get _hasClipboardPeers => node?.peers.values.any((peer) => peer.clipboardEnabled) ?? false;
+  bool get _canSync => !_closing && autoClipboard && (!isAndroid || mobileActive) && _hasClipboardPeers;
+
+  bool _canDeliver(Peer peer, ClipboardPayload payload) =>
+      peer.clipboardEnabled && node?.peers[peer.id] == peer &&
+      DateTime.now().difference(payload.createdAt) < const Duration(minutes: 1);
+
+  void _resetClipboard() {
+    _clipboardPrimed = false;
+    _lastDigest = null;
+    _pendingClipboard.clear();
+    _clipboardDebounce?.cancel();
+  }
+
+  void _clipboardChanged() {
+    if (!_canSync) return;
+    _clipboardDebounce?.cancel();
+    _clipboardDebounce = Timer(const Duration(milliseconds: 90), () => unawaited(syncClipboard()));
+  }
+
+  Future<ClipboardPayload?> _readClipboard({bool manual = false}) async {
+    if (isAndroid && await platformChannel.invokeMethod<bool>('clipboardSensitive') == true) {
+      if (manual) throw StateError(localizeMessage("Приложение пометило буфер как конфиденциальный"));
+      return null;
+    }
+    return clipboard.read();
+  }
+
+  void _rememberClipboard(String? digest) {
+    _lastDigest = digest;
+    _clipboardPrimed = true;
+    _pendingClipboard.clear();
+  }
+
+  Future<void> syncClipboard() async {
+    _pendingClipboard.removeWhere((peer, payload) => !_canDeliver(peer, payload));
+    if (!_canSync) return;
+    if (_polling) {
+      _pollAgain = true;
+      return;
+    }
     _polling = true;
     try {
       await _serializeClipboard(() async {
-        if (isAndroid && await platformChannel.invokeMethod<bool>('clipboardSensitive') == true) return;
-        final payload = await clipboard.read();
-        if (payload == null) { _lastDigest = null; return; }
-        final digest = payload.digest;
-        if (_lastDigest == null) { _lastDigest = digest; return; }
-        if (digest == _lastDigest) return;
-        await node!.sendClipboard(payload);
-        _lastDigest = digest;
+        if (!_canSync) return;
+        final payload = await _readClipboard().timeout(const Duration(seconds: 5));
+        if (!_canSync) return;
+        final digest = payload?.digest;
+        if (_clipboardPrimed && digest == _lastDigest) return;
+        final changed = _clipboardPrimed;
+        _rememberClipboard(digest);
+        if (!changed || payload == null) return;
+        for (final peer in peers.where((peer) => peer.clipboardEnabled)) {
+          _pendingClipboard[peer] = payload;
+        }
       });
     } catch (_) {
+      return;
     } finally {
       _polling = false;
+      if (_pollAgain) {
+        _pollAgain = false;
+        _clipboardChanged();
+      }
+    }
+    await Future.wait(_pendingClipboard.keys.toList().map(_deliverClipboard));
+  }
+
+  Future<void> _deliverClipboard(Peer peer) async {
+    if (!peer.online || !_sendingClipboard.add(peer)) return;
+    try {
+      while (_canSync && peer.online) {
+        final payload = _pendingClipboard[peer];
+        if (payload == null || !_canDeliver(peer, payload)) break;
+        bool current() => _canSync && _pendingClipboard[peer] == payload && _canDeliver(peer, payload);
+        try {
+          await node!.sendClipboard(payload, target: peer, isCurrent: current);
+        } on RemoteFailure catch (error) {
+          if (error.status != 403 && error.status != 401 && error.status != 400) break;
+        } catch (_) {
+          break;
+        }
+        if (_pendingClipboard[peer] == payload) _pendingClipboard.remove(peer);
+      }
+    } finally {
+      _sendingClipboard.remove(peer);
     }
   }
 
-  Future<void> pushClipboard() => _serializeClipboard(() async {
-    if (isAndroid && await platformChannel.invokeMethod<bool>('clipboardSensitive') == true) {
-      throw StateError(localizeMessage("Приложение пометило буфер как конфиденциальный"));
-    }
-    final payload = await clipboard.read();
-    if (payload == null) throw StateError(localizeMessage("В буфере нет текста или изображения"));
+  Future<void> pushClipboard() async {
     final peer = selectedPeer;
     if (peer == null) throw StateError(localizeMessage('Выберите устройство'));
+    late final ClipboardPayload payload;
+    await _serializeClipboard(() async {
+      final value = await _readClipboard(manual: true).timeout(const Duration(seconds: 12));
+      if (value == null) throw StateError(localizeMessage("В буфере нет текста или изображения"));
+      payload = value;
+      _rememberClipboard(payload.digest);
+    });
     await node!.sendClipboard(payload, target: peer);
-    _lastDigest = payload.digest;
-  });
+  }
 
   Future<void> _receiveClipboard(ClipboardPayload payload) => _serializeClipboard(() async {
     if (!receiveClipboard) return;
-    await clipboard.write(payload);
-    _lastDigest = payload.digest;
+    await clipboard.write(payload).timeout(const Duration(seconds: 10));
+    _rememberClipboard(payload.digest);
   });
 
   Future<void> sendText(String text) async {
@@ -586,6 +711,19 @@ class BridgeController extends ChangeNotifier {
     catch (error) { record(Activity(localizeMessage("Не удалось открыть папку"), '$error', error: true)); }
   }
 
+  Future<void> revealReceivedFile(Activity activity) async {
+    if (!activity.isReceivedFile) throw const FileSystemException();
+    if (isAndroid) {
+      await platformChannel.invokeMethod<void>('showReceivedInFolder', {
+        'location': activity.path,
+        if (activity.parentUri != null) 'parent': activity.parentUri,
+        if (activity.relative != null) 'relative': activity.relative,
+      });
+    } else {
+      await DesktopShell.revealFile(activity.path!);
+    }
+  }
+
   Future<void> openReceivedFolder() async {
     final current = node;
     if (current == null) throw StateError(localizeMessage("Папка получения ещё не готова"));
@@ -723,20 +861,60 @@ class BridgeController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setDesktop({bool? hide, bool? startup}) async {
-    if (hide != null) closeToTray = hide;
+  Future<void> setDesktop({bool? hide, bool? startup, bool? minimized}) async {
     if (startup != null) await desktop?.setStartup(startup);
+    if (hide != null) closeToTray = hide;
+    if (minimized != null) startMinimized = minimized;
     await _saveSettings();
     notifyListeners();
   }
 
   Future<void> setRelay(String value) async {
-    final address = value.trim();
-    await node!.configureRelay(address.isEmpty ? null : address);
-    relayAddress = address.isEmpty ? null : address;
+    final address = normalizeRelayUrl(value);
+    if (!sameRelay(address, relayAddress)) await _stopQuickBridge();
+    await _connectRelay(address.isEmpty ? null : address);
+    if (!temporaryRelay) _savedRelay = relayAddress;
     await _saveSettings();
-    record(Activity(localizeMessage("Интернет-подключение"), node!.relayHost?.online == true ? localizeMessage("Ретранслятор подключён") : address.isEmpty ? localizeMessage("Ретранслятор выключен") : localizeMessage("Ожидается подключение к серверу")));
+  }
+
+  Future<void> _connectRelay(String? address) async {
+    await node!.configureRelay(address, localUrl: _quickBridge?.localUrl, waitForConnection: false);
+    relayAddress = address;
+    if (_closing) return;
     notifyListeners();
+    unawaited(node!.checkPeers());
+  }
+
+  Future<void> startQuickBridge() async {
+    if (!canHostBridge || hostingBridge) return;
+    late final QuickBridge bridge;
+    bridge = QuickBridge(onExit: () {
+      if (_quickBridge != bridge || _closing) return;
+      _quickBridge = null;
+      unawaited(_connectRelay(_savedRelay));
+      record(Activity(localizeMessage("Интернет-подключение"),
+        localizeMessage("Временный мост остановлен. Запустите его снова и отправьте новый код."), error: true));
+    });
+    _quickBridge = bridge;
+    notifyListeners();
+    try {
+      final url = await bridge.start();
+      if (_quickBridge == bridge && !_closing) await _connectRelay(url);
+    } catch (_) {
+      if (_quickBridge == bridge) await _stopQuickBridge();
+      rethrow;
+    }
+  }
+
+  Future<void> _stopQuickBridge() async {
+    final bridge = _quickBridge;
+    _quickBridge = null;
+    await bridge?.close();
+  }
+
+  Future<void> stopTemporaryRelay() async {
+    await _stopQuickBridge();
+    await _connectRelay(_savedRelay);
   }
 
   Future<void> sendPendingFiles() async {
@@ -769,7 +947,10 @@ class BridgeController extends ChangeNotifier {
   }
 
   Future<void> shutdown() async {
+    _closing = true;
+    await _stopQuickBridge();
     _clipboardTimer?.cancel();
+    _resetClipboard();
     if (isAndroid) await platformChannel.invokeMethod<void>('stopConnection');
     await backup?.close();
     await queue?.close();
@@ -780,7 +961,10 @@ class BridgeController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _closing = true;
+    unawaited(_stopQuickBridge());
     _clipboardTimer?.cancel();
+    _resetClipboard();
     queue?.removeListener(notifyListeners);
     selection.removeListener(notifyListeners);
     selection.dispose();

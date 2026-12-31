@@ -6,7 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:open_filex/open_filex.dart';
-import 'package:qr_flutter/qr_flutter.dart';
+import 'connection_panel.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 
 import '../core/controller.dart';
@@ -28,6 +28,7 @@ import 'attachment_sheet.dart';
 import 'media_composer.dart';
 import 'media_thumbnail.dart';
 import 'receive_destination.dart';
+import 'transfer_history.dart';
 import '../core/media_library.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
@@ -314,55 +315,34 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
     if (node == null) return;
     final addresses = await node.addresses();
     if (!mounted) return;
-    if (addresses.isEmpty && node.relayUrl != null) addresses.add('127.0.0.1');
-    if (addresses.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(tr(context, "Подключитесь к Wi-Fi или локальной сети"))));
+    if (addresses.isEmpty && node.relayUrl == null) {
+      await _relaySettings();
       return;
     }
-    var host = addresses.first;
-    await showDialog<void>(context: context, builder: (context) => StatefulBuilder(
-      builder: (context, setDialogState) {
-        final code = node.invite(host).encode();
-        return AlertDialog(scrollable: true, title: Text(tr(context, "Добавить устройство")),
-          content: SizedBox(width: 340, child: Column(mainAxisSize: MainAxisSize.min, children: [
-            Container(padding: EdgeInsets.all(12), color: Colors.white,
-              child: QrImageView(data: code, size: 250, backgroundColor: Colors.white)),
-            SizedBox(height: 18),
-            Text(tr(context, "Откройте LinkInDrop на другом устройстве и отсканируйте код. Используйте общую сеть или настроенный ретранслятор."),
-              style: TextStyle(color: subdued)),
-            if (addresses.length > 1) ChoiceField<String>(label: tr(context, 'IPv4 / DNS'), value: host, options: {for (final ip in addresses) ip: ip},
-              onChanged: (value) => setDialogState(() => host = value)),
-            SizedBox(height: 8),
-            SelectableText('$host:${node.port}', style: TextStyle(color: subdued)),
-            Text(tr(context, "Выберите адрес сети, доступной второму устройству. Для подключения на расстоянии используйте адрес общей VPN-сети."),
-              style: TextStyle(color: subdued, fontSize: 12)),
-            SizedBox(height: 12),
-            TextButton.icon(onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: code));
-              if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text(tr(context, "Код скопирован. Действует 5 минут"))));
-            }, icon: Icon(Icons.copy_rounded), label: Text(tr(context, "Скопировать код"))),
-          ])),
-          actions: [TextButton(onPressed: () => Navigator.pop(context), child: Text(tr(context, "Закрыть")))]);
-      }));
+    await showDialog<void>(context: context, builder: (_) => InviteDialog(
+      controller: c, host: addresses.firstOrNull ?? '127.0.0.1'));
   }
 
-  Future<void> _enterCode() async {
-    final text = TextEditingController();
-    final value = await showDialog<String>(context: context, builder: (context) => AlertDialog(
-      title: Text(tr(context, "Подключиться")), content: SizedBox(width: 420,
-        child: TextField(controller: text, maxLines: 4, autofocus: true,
-          decoration: InputDecoration(hintText: tr(context, "Вставьте код с другого устройства")))),
-      actions: [TextButton(onPressed: () => Navigator.pop(context), child: Text(tr(context, "Отмена"))),
-        FilledButton(onPressed: () => Navigator.pop(context, text.text), child: Text(tr(context, "Подключиться")))]));
-    text.dispose();
-    if (value != null) await c.run(() => c.pair(value));
+  Future<void> _enterCode({String initial = ''}) async {
+    final value = await showDialog<String>(context: context, builder: (_) => CodeDialog(
+      initial: initial, currentRelay: c.relayAddress));
+    if (value == null || !mounted) return;
+    var connected = false;
+    await c.run(() async {
+      await c.pair(value);
+      connected = true;
+    });
+    if (connected && mounted) {
+      _navigate(0);
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(tr(context, 'Устройство подключено'))));
+    }
   }
 
   Future<void> _scan() async {
     final code = await Navigator.push<String>(context,
       MaterialPageRoute(builder: (_) => ScanScreen()));
-    if (code != null) await c.run(() => c.pair(code));
+    if (code != null && mounted) await _enterCode(initial: code);
   }
 
   Future<void> _sendFiles() async {
@@ -529,19 +509,20 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
   }
 
   Future<void> _relaySettings() async {
-    final text = TextEditingController(text: c.relayAddress ?? '');
-    final saved = await showDialog<bool>(context: context, builder: (context) => AlertDialog(
-      scrollable: true, title: Text(tr(context, "Подключение через интернет")),
-      content: SizedBox(width: 430, child: Column(mainAxisSize: MainAxisSize.min, children: [
-        Text(tr(context, "Укажите адрес сервера LinkInDrop. Код подключения передаст его второму устройству. VPN не нужен; содержимое защищено соединением с проверкой сертификата устройства.")),
-        SizedBox(height: 14), TextField(controller: text,
-          decoration: InputDecoration(labelText: tr(context, "Адрес сервера"), hintText: 'wss://relay.example.com')),
-        SizedBox(height: 10), Text(tr(context, "Пустой адрес выключает ретранслятор.")),
-      ])), actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: Text(tr(context, "Отмена"))),
-        FilledButton(onPressed: () => Navigator.pop(context, true), child: Text(tr(context, "Подключить")))]));
-    final value = text.text;
-    text.dispose();
-    if (saved == true) await c.run(() => c.setRelay(value));
+    final result = await showDialog<(BridgeAction, String?)>(context: context,
+      builder: (_) => BridgeDialog(controller: c));
+    if (result == null || !mounted) return;
+    switch (result.$1) {
+      case BridgeAction.temporary:
+        await c.run(c.startQuickBridge);
+        if (mounted && c.hostingBridge) await _showInvite();
+      case BridgeAction.save:
+        await c.run(() => c.setRelay(result.$2!));
+      case BridgeAction.disable:
+        await c.run(() => c.setRelay(''));
+      case BridgeAction.stop:
+        await c.run(c.stopTemporaryRelay);
+    }
   }
 
   Future<void> _backupFolder() async {
@@ -574,8 +555,13 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
           Expanded(child: Text(job.name, maxLines: 2, overflow: TextOverflow.ellipsis))]),
         SizedBox(height: 6),
         Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('${job.backupPaused ? tr(context, "Фотобэкап выключен") : job.state == 'completed' && job.skipped ? tr(context, "Пропущено") : labels[job.state] ?? job.state}${job.state == 'running' ? ' · ${(job.progress * 100).round()}%' : ''}', style: TextStyle(color: job.state == 'completed' ? successColor(context) : job.state == 'failed' ? Theme.of(context).colorScheme.error : job.state == 'paused' ? warningColor(context) : subdued)),
-          if (job.error != null) Text(job.error!, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+          if (job.state == 'waiting' && c.node?.peers[job.peerId]?.online == false)
+            Text(tr(context, 'Продолжим, когда {0} появится в сети', [c.node!.peers[job.peerId]!.name]),
+              style: TextStyle(color: warningColor(context)))
+          else ...[
+            Text('${job.backupPaused ? tr(context, "Фотобэкап выключен") : job.state == 'completed' && job.skipped ? tr(context, "Пропущено") : labels[job.state] ?? job.state}${job.state == 'running' ? ' · ${(job.progress * 100).round()}%' : ''}', style: TextStyle(color: job.state == 'completed' ? successColor(context) : job.state == 'failed' ? Theme.of(context).colorScheme.error : job.state == 'paused' ? warningColor(context) : subdued)),
+            if (job.error != null) Text(job.error!, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+          ],
           if (job.state == 'running') ...[
             Text(tr(context, "{0} / {1} · {2}/с{3}", [_fileSize(job.doneBytes), _fileSize(job.totalBytes), _fileSize(job.bytesPerSecond.round()), job.remainingSeconds == null ? '' : tr(context, " · осталось {0}", [_remaining(job.remainingSeconds!)])])),
             LinearProgressIndicator(value: job.progress),
@@ -603,13 +589,16 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       if (c.isAndroid) BackgroundSettings(controller: c),
       if (!c.isAndroid) SectionHeading(tr(context, 'Фоновая работа')),
-      if (Platform.isWindows || Platform.isLinux) ...[
+      if (!c.isAndroid && (Platform.isWindows || Platform.isLinux)) ...[
         SwitchListTile(contentPadding: EdgeInsets.zero, title: Text(tr(context, "Сворачивать в трей при закрытии")),
           value: c.closeToTray, onChanged: (value) => c.run(() => c.setDesktop(hide: value))),
         SwitchListTile(contentPadding: EdgeInsets.zero, title: Text(tr(context, "Запускать вместе с системой")),
           value: c.desktop?.startupEnabled ?? false,
           onChanged: c.desktop == null ? null : (value) => c.run(() => c.setDesktop(startup: value))),
-        Text(tr(context, "Перетащите файлы или папку на устройство, чтобы подготовить передачу."), style: TextStyle(color: subdued)),
+        SwitchListTile(contentPadding: EdgeInsets.zero, title: Text(tr(context, 'Запускать свёрнутым')),
+          subtitle: Text(tr(context, 'При запуске системы приложение остаётся в трее')),
+          value: c.startMinimized,
+          onChanged: c.desktop?.startupEnabled != true ? null : (value) => c.run(() => c.setDesktop(minimized: value))),
       ],
       Divider(height: 32),
       SectionHeading(tr(context, 'Резервное копирование фото'), help: tr(context, 'Фото сохраняются в папке получения с исходными именами и подпапками: DCIM/Camera/photo.jpg. Оригиналы остаются на устройстве; уже скопированные файлы по тому же пути повторно не отправляются.')),
@@ -654,14 +643,66 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
   Future<void> _networkHelp() => showDialog<void>(context: context,
     builder: (context) => AlertDialog(title: Text(tr(context, "Подключение по локальной сети")),
       content: SingleChildScrollView(child: SelectableText(
-        tr(context, "1. Подключите оба устройства к одной обычной Wi-Fi сети. Гостевая сеть может запрещать связь между устройствами.\n\n2. Проверьте доступ к локальной сети в VPN на телефоне и ПК. Для проверки временно отключите VPN, WARP и сетевые фильтры.\n\n3. На Windows нажмите «Разрешить локальные подключения» в LinkInDrop. Windows запросит права администратора. Правила разрешают только LinkInDrop и только локальную подсеть.\n\n4. Если адаптеров несколько, выберите в QR адрес сети второго устройства. Проверьте порт под QR: после смены порта обновите правило Windows Firewall.\n\n5. Для доступа на расстоянии подключите оба устройства к общей VPN-сети. В меню устройства укажите его удалённый адрес. Разрешите входящий TCP из адреса VPN в брандмауэре и оставьте LinkInDrop запущенным."))),
+        tr(context, "Оба устройства в одной сети?\nУбедитесь, что LinkInDrop запущен на обоих. Гостевая сеть и VPN могут мешать прямому соединению. В Windows нажмите «Разрешить локальные подключения».\n\nУстройства в разных сетях?\nОткройте «Связь через интернет» на компьютере, запустите мост и отправьте код. При наличии общей VPN-сети можно указать удалённый адрес в меню устройства."))),
       actions: [TextButton(onPressed: () => Navigator.pop(context), child: Text(tr(context, "Закрыть")))]));
 
+  Future<void> _openFile(Activity item, {bool folder = false}) async {
+    final location = item.path;
+    if (location == null || !item.isReceivedFile) return;
+    try {
+      if (folder) {
+        await c.revealReceivedFile(item);
+      } else if (location.startsWith('content://')) {
+        await c.platformChannel.invokeMethod<void>('openReceivedFile', {'location': location});
+      } else {
+        if (!await File(location).exists()) throw const FileSystemException();
+        final result = await OpenFilex.open(location);
+        if (result.type == ResultType.fileNotFound) throw const FileSystemException();
+        if (result.type != ResultType.done) throw StateError(result.message);
+      }
+    } catch (error) {
+      if (!mounted) return;
+      final message = switch (error) {
+        PlatformException(code: 'folderAccess') => tr(context, 'Нет доступа к этой папке. Выберите её заново в разделе «Полученные».'),
+        PlatformException(code: 'fileMissing') || FileSystemException() => tr(context, 'Файл перемещён или удалён'),
+        _ => folder ? tr(context, 'Не удалось открыть папку') : tr(context, 'Не удалось открыть файл'),
+      };
+      ScaffoldMessenger.of(context)..removeCurrentSnackBar()..showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
+  String _receivedLocation(Activity item) {
+    final path = item.path!;
+    if (!path.startsWith('content://') && !c.isAndroid) return path;
+    final relative = item.relative ?? path.split('/inbox/').last;
+    final parts = relative.split('/')..removeLast();
+    return [if (!path.startsWith('content://')) tr(context, 'Встроенная папка LinkInDrop'),
+      if (!relative.startsWith('content://')) ...parts, item.name ?? item.title].join(' / ');
+  }
+
   Future<void> _showActivity(Activity activity) => showDialog<void>(context: context,
-    builder: (context) => AlertDialog(title: Text(activity.title),
-      content: SizedBox(width: 480, child: SingleChildScrollView(child: SelectableText(activity.detail))),
-      actions: [TextButton(onPressed: _networkHelp, child: Text(tr(context, "Проверить сеть"))),
-        TextButton(onPressed: () => Navigator.pop(context), child: Text(tr(context, "Закрыть")))]));
+    builder: (context) => AlertDialog(scrollable: true, title: Text(activity.name ?? activity.title),
+      content: SizedBox(width: 480, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        if (activity.name != null) Text(activity.title),
+        if (activity.detail.isNotEmpty) SelectableText(activity.detail),
+        if (activity.isReceivedFile) ...[
+          const SizedBox(height: 18),
+          Text(tr(context, 'Расположение'), style: Theme.of(context).textTheme.labelLarge),
+          const SizedBox(height: 4),
+          SelectableText(_receivedLocation(activity)),
+        ],
+      ])),
+      actions: [
+        if (activity.error && activity.kind == null)
+          TextButton(onPressed: _networkHelp, child: Text(tr(context, 'Проверить сеть'))),
+        if (activity.isReceivedFile) ...[
+          TextButton.icon(onPressed: () { Navigator.pop(context); _openFile(activity); },
+            icon: const Icon(Icons.open_in_new_rounded), label: Text(tr(context, 'Открыть файл'))),
+          TextButton.icon(onPressed: () { Navigator.pop(context); _openFile(activity, folder: true); },
+            icon: const Icon(Icons.folder_open_rounded), label: Text(tr(context, 'Показать в папке'))),
+        ],
+        TextButton(onPressed: () => Navigator.pop(context), child: Text(tr(context, 'Закрыть'))),
+      ]));
 
   Future<void> _forget(Peer peer) async {
     final yes = await showDialog<bool>(context: context, builder: (context) => AlertDialog(
@@ -716,19 +757,60 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
 
   Widget _pageHeader(String title) => Text(title, style: TextStyle(fontSize: _compact ? 26 : 32, fontWeight: FontWeight.w700, letterSpacing: -.6));
 
-  Widget _recipient() => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-    ChoiceField<String>(key: const ValueKey('recipient'), label: tr(context, 'Получатель'), value: c.selectedPeer?.id,
-      options: {for (final peer in c.peers) peer.id: '${peer.name} · ${peer.online ? tr(context, 'В сети') : tr(context, 'Не в сети')}'},
-      icon: Icons.devices_outlined, selectedChild: c.selectedPeer == null ? null : Row(children: [
-        Expanded(child: Text(c.selectedPeer!.name, maxLines: 1, overflow: TextOverflow.ellipsis)), const SizedBox(width: 8),
-        Icon(Icons.circle, size: 8, color: c.selectedPeer!.online ? successColor(context) : subdued), const SizedBox(width: 6),
-        Text(c.selectedPeer!.online ? tr(context, 'В сети') : tr(context, 'Не в сети'), style: TextStyle(color: c.selectedPeer!.online ? successColor(context) : subdued, fontSize: 12)),
-      ]), onChanged: c.busy ? null : c.selectPeer),
-    const SizedBox(height: 8), Align(alignment: Alignment.centerLeft, child: TextButton.icon(onPressed: c.node == null ? null : _browseFiles,
-      icon: const Icon(Icons.folder_open_outlined), label: Text(c.selectedPeer == null ? tr(context, 'Файлы устройства') : tr(context, 'Открыть файлы {0}', [c.selectedPeer!.name])))),
-    if (c.peers.isEmpty) Align(alignment: Alignment.centerLeft, child: OutlinedButton.icon(onPressed: c.busy ? null : _showInvite,
-      icon: const Icon(Icons.add_rounded), label: Text(tr(context, 'Добавить устройство')))),
-  ]);
+  Widget _connectPanel({bool devices = false}) => ConnectionPanel(
+    controller: c, showInvite: _showInvite, enterCode: _enterCode, scan: _scan,
+    devices: devices, openBridge: _relaySettings);
+
+  String _route(Peer peer) {
+    if (!peer.online) return tr(context, 'Не в сети');
+    final mode = peer.activeRelay ? tr(context, 'Через интернет')
+      : peer.remoteHost == peer.connectionHost ? tr(context, 'VPN / удалённый адрес') : tr(context, 'Напрямую');
+    return peer.latencyMs == null ? mode : '$mode${tr(context, " · {0} мс", [peer.latencyMs])}';
+  }
+
+  Widget _recipient() {
+    final peer = c.selectedPeer;
+    final multiple = c.peers.length > 1;
+    final online = peer?.online == true;
+    final color = online ? successColor(context) : subdued;
+    final device = Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(peer?.name ?? tr(context, 'Выберите устройство'), maxLines: 2, overflow: TextOverflow.ellipsis,
+        style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+      if (peer != null) ...[
+        const SizedBox(height: 4),
+        Row(children: [
+          Icon(Icons.circle, size: 8, color: color), const SizedBox(width: 6),
+          Flexible(child: Text(_route(peer), style: TextStyle(color: color, fontSize: 13))),
+        ]),
+      ],
+    ]);
+    final selector = multiple ? ChoiceField<String>(key: const ValueKey('recipient'),
+      label: tr(context, 'Получатель'), showLabel: false, value: peer?.id,
+      options: {for (final target in c.peers) target.id:
+        '${target.name} · ${target.online ? tr(context, 'В сети') : tr(context, 'Не в сети')}'},
+      icon: Icons.devices_outlined, selectedChild: device, onChanged: c.busy ? null : c.selectPeer)
+      : Row(key: const ValueKey('recipient'), children: [
+        Container(width: 48, height: 48, decoration: BoxDecoration(color: mint.withValues(alpha: .09),
+          borderRadius: BorderRadius.circular(14)), child: Icon(Icons.devices_rounded, color: mint)),
+        const SizedBox(width: 12), Expanded(child: device),
+      ]);
+    final browse = TextButton.icon(onPressed: c.node == null ? null : _browseFiles,
+      icon: const Icon(Icons.folder_open_outlined), label: Text(peer == null ? tr(context, 'Файлы устройства') :
+        tr(context, 'Открыть файлы {0}', [peer.name]), maxLines: 2, overflow: TextOverflow.ellipsis));
+    return _panel(Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Text(tr(context, 'Получатель'), style: TextStyle(color: subdued, fontSize: 13, fontWeight: FontWeight.w500)),
+      const SizedBox(height: 8),
+      if (_compact || MediaQuery.textScalerOf(context).scale(16) > 20) ...[
+        selector, const SizedBox(height: 4), Align(alignment: Alignment.centerLeft, child: browse),
+      ] else Row(children: [Expanded(flex: 3, child: selector), const SizedBox(width: 12),
+        Flexible(flex: 2, child: Align(alignment: Alignment.centerRight, child: browse))]),
+      if (peer?.online == false) Text(tr(context, 'Файлы останутся в очереди и отправятся, когда устройство появится в сети.'),
+        style: TextStyle(color: subdued, fontSize: 13)),
+      if (peer?.online == false || peer?.relayOffer != null) ...[
+        const Divider(height: 22), BridgeStatus(controller: c, onTap: _relaySettings),
+      ],
+    ]));
+  }
 
   Future<void> _selectFolder() async {
     if (c.isAndroid) {
@@ -757,9 +839,15 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
     await c.run(c.pushClipboard);
     if (!mounted) return;
     final activity = c.activities.isEmpty ? null : c.activities.first;
-    if (activity != null && activity != before && !activity.error) ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      backgroundColor: activity.error ? Theme.of(context).colorScheme.errorContainer : successColor(context),
-      content: Text(activity.error ? activity.detail : activity.title, style: TextStyle(color: activity.error ? Theme.of(context).colorScheme.onErrorContainer : Colors.white))));
+    if (activity != null && activity != before && !activity.error) {
+      ScaffoldMessenger.of(context)..removeCurrentSnackBar()..showSnackBar(SnackBar(
+        duration: const Duration(seconds: 2),
+        content: Row(children: [
+          Icon(Icons.check_circle_outline_rounded, size: 20, color: Theme.of(context).colorScheme.onInverseSurface),
+          const SizedBox(width: 10),
+          Expanded(child: Text(activity.title)),
+        ])));
+    }
   }
 
   Widget _sourceRow(SelectedSource source) => Padding(padding: EdgeInsets.symmetric(vertical: 6), child: Row(children: [
@@ -779,32 +867,48 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
 
   Widget _transferPage() {
     final disabled = c.busy || c.selection.loading || c.selection.sending;
+    final peer = c.selectedPeer;
+    final selected = c.selection.items.isNotEmpty;
+    final canSendNow = !disabled && peer?.online == true;
+    final text = OutlinedButton.icon(key: const ValueKey('compose-text'), onPressed: disabled ? null : _sendText,
+      icon: const Icon(Icons.edit_note_rounded), label: Text(tr(context, 'Текст')));
+    final clipboard = OutlinedButton.icon(key: const ValueKey('send-clipboard'),
+      onPressed: canSendNow ? _pushClipboard : null, icon: const Icon(Icons.content_paste_go_rounded),
+      label: Text(tr(context, 'Отправить буфер')));
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      _pageHeader(tr(context, 'Передача')), const SizedBox(height: 24), _recipient(), const SizedBox(height: 16),
-      if (c.isAndroid) ...[
-        if (c.selection.items.isEmpty) FilledButton.icon(key: const ValueKey('attach'), onPressed: disabled ? null : _attachments,
+      _pageHeader(tr(context, 'Передача')), const SizedBox(height: 18),
+      if (c.peers.isEmpty) _connectPanel() else _recipient(),
+      const SizedBox(height: 16),
+      if (c.isAndroid)
+        if (!selected) FilledButton.icon(key: const ValueKey('attach'), onPressed: disabled ? null : _attachments,
           icon: const Icon(Icons.attach_file_rounded), label: Text(tr(context, 'Прикрепить')))
-        else OutlinedButton.icon(key: const ValueKey('attach'), onPressed: disabled ? null : _attachments, icon: const Icon(Icons.attach_file_rounded), label: Text(tr(context, 'Прикрепить'))), const SizedBox(height: 8),
-        ActionRow(flexes: const [2, 3], children: [
-          OutlinedButton.icon(key: const ValueKey('compose-text'), onPressed: disabled ? null : _sendText, icon: const Icon(Icons.notes_outlined), label: Text(tr(context, 'Текст'))),
-          OutlinedButton.icon(key: const ValueKey('send-clipboard'), onPressed: disabled || c.selectedPeer == null ? null : _pushClipboard, icon: const Icon(Icons.send_rounded), label: Text(tr(context, 'Отправить буфер'))),
-        ]),
-      ] else ActionRow(children: [
-        OutlinedButton.icon(onPressed: disabled ? null : _sendFiles, icon: const Icon(Icons.description_outlined), label: Text(tr(context, 'Выбрать файлы'))),
-        OutlinedButton.icon(onPressed: disabled ? null : _selectFolder, icon: const Icon(Icons.folder_outlined), label: Text(tr(context, 'Добавить папку'))),
-        OutlinedButton.icon(key: const ValueKey('compose-text'), onPressed: disabled ? null : _sendText, icon: const Icon(Icons.notes_outlined), label: Text(tr(context, 'Текст'))),
-        OutlinedButton.icon(key: const ValueKey('send-clipboard'), onPressed: disabled || c.selectedPeer == null ? null : _pushClipboard, icon: const Icon(Icons.send_rounded), label: Text(tr(context, 'Отправить буфер'))),
-      ]),
-      Row(children: [Expanded(child: Text(c.selectedPeer == null ? tr(context, 'Выберите устройство') : tr(context, 'Отправка сразу на {0}', [c.selectedPeer!.name]),
-        style: TextStyle(color: subdued, fontSize: 12))), HelpButton(title: tr(context, 'Отправить буфер'),
-          message: tr(context, 'Сразу отправляет текущий текст или изображение из буфера выбранному получателю. Для редактирования используйте «Текст».'))]),
-      if (c.selection.items.isNotEmpty) _selectionPreview(),
-      if (!c.isAndroid) ...[const SizedBox(height: 16), _dropZone()],
+        else OutlinedButton.icon(key: const ValueKey('attach'), onPressed: disabled ? null : _attachments,
+          icon: const Icon(Icons.add_rounded), label: Text(tr(context, 'Прикрепить')))
+      else _dropZone(disabled),
       if (c.selection.loading) const Padding(padding: EdgeInsets.all(8), child: LinearProgressIndicator()),
-      if (c.selection.items.isNotEmpty) ...[const SizedBox(height: 16), Align(alignment: _compact ? Alignment.center : Alignment.centerRight, child: FilledButton.icon(
-        key: const ValueKey('send-selection'), onPressed: disabled || c.selectedPeer == null ? null : () => c.run(c.sendSelection),
-        icon: const Icon(Icons.file_upload_outlined), label: Text(c.selection.sending ? tr(context, 'Добавляем в очередь…') : c.selection.hasDirectories ? tr(context, 'Передать выбранное') : trFiles(context, c.selection.items.length))))],
-      const SizedBox(height: 24), if ((c.queue?.pending ?? 0) > 0) ...[_queue(), const SizedBox(height: 24)], _history(),
+      if (selected) ...[
+        _selectionPreview(),
+        const SizedBox(height: 12),
+        Align(alignment: _compact ? Alignment.center : Alignment.centerRight, child: FilledButton.icon(
+          key: const ValueKey('send-selection'), onPressed: disabled || peer == null ? null : () => c.run(c.sendSelection),
+          icon: Icon(peer?.online == false ? Icons.schedule_rounded : Icons.send_rounded),
+          label: Text(c.selection.sending ? tr(context, 'Добавляем в очередь…') :
+            peer?.online == false ? tr(context, 'Добавить в очередь') :
+            c.selection.hasDirectories ? tr(context, 'Передать выбранное') : trFiles(context, c.selection.items.length)))),
+      ],
+      const SizedBox(height: 10),
+      if (c.peers.isNotEmpty)
+        Row(children: [
+          Expanded(child: Text(peer == null ? tr(context, 'Выберите устройство') :
+            peer.online ? tr(context, 'Отправка сразу на {0}', [peer.name]) : tr(context, 'Для текста и буфера нужна связь с устройством'),
+            style: TextStyle(color: subdued, fontSize: 13))),
+          HelpButton(title: tr(context, 'Отправить буфер'),
+            message: tr(context, 'Сразу отправляет текущий текст или изображение из буфера выбранному получателю. Для редактирования используйте «Текст».')),
+        ]),
+      ActionRow(flexes: const [2, 3], children: [text, clipboard]),
+      const SizedBox(height: 20),
+      if ((c.queue?.pending ?? 0) > 0) ...[_queue(), const SizedBox(height: 20)],
+      _history(),
     ]);
   }
 
@@ -849,12 +953,7 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
           _pageHeader(tr(context, 'Настройки')), SizedBox(height: 20), _appearance(), Divider(height: 32),
           _section(tr(context, 'Общий буфер'), Icons.content_paste, _clipboard()), SizedBox(height: 16),
           _settings(), SizedBox(height: 16),
-          SectionHeading(tr(context, 'Интернет-подключение')),
-      SizedBox(height: 12),
-      Text(c.node?.relayHost?.online == true ? tr(context, "Интернет: ретранслятор подключён")
-        : c.relayAddress == null ? tr(context, "Интернет: ретранслятор не настроен") : tr(context, "Интернет: ожидается сервер"), style: TextStyle(color: subdued)),
-      TextButton.icon(onPressed: c.busy ? null : _relaySettings, icon: Icon(Icons.public_rounded),
-        label: Text(tr(context, "Настроить доступ без VPN"))),
+          BridgeStatus(controller: c, onTap: _relaySettings),
           const Divider(height: 32),
           ReliabilityPanel(controller: c, openFolder: (peer, folder) => _browseFiles(target: peer, initial: folder),
             onCheckUpdates: _checkingUpdate || _applyingUpdate || _pendingUpdate != null || _androidUpdateStep != null
@@ -887,15 +986,8 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
     Row(children: [Expanded(child: Text(tr(context, 'Мои устройства'), style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600))),
       _badge(tr(context, "{0} в сети", [c.onlineCount]), successColor(context))]),
     SizedBox(height: 18),
-    if (c.peers.isEmpty) Padding(padding: EdgeInsets.symmetric(vertical: 24),
-      child: Text(tr(context, "Свяжите телефон и компьютер один раз.\nДальше они будут узнавать друг друга."), style: TextStyle(color: subdued, height: 1.6))),
     for (final peer in c.peers) Padding(padding: EdgeInsets.only(bottom: 8), child: _device(peer)),
-    SizedBox(height: 12),
-    ActionRow(children: [FilledButton.icon(onPressed: c.busy ? null : _showInvite, icon: const Icon(Icons.add_rounded), label: Text(tr(context, 'Добавить'))),
-      OutlinedButton(onPressed: c.busy ? null : _enterCode, child: Text(tr(context, 'Ввести код')))]),
-    if (c.isAndroid) ...[const SizedBox(height: 8), OutlinedButton.icon(onPressed: c.busy ? null : _scan, icon: const Icon(Icons.qr_code_scanner_rounded), label: Text(tr(context, 'Сканировать QR')))],
-    if (c.pairingStage != null) Padding(padding: EdgeInsets.only(top: 12),
-      child: Text(c.pairingStage!, style: TextStyle(color: mint))),
+    _connectPanel(devices: true),
     if (c.node?.nearby.isNotEmpty == true) Padding(padding: EdgeInsets.only(top: 16),
       child: Text(tr(context, "Рядом: {0}", [c.node!.nearby.values.map((d) => d['name']).join(', ')]),
         style: TextStyle(color: subdued, fontSize: 12))),
@@ -916,7 +1008,7 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
       child: ListTile(onTap: () => c.selectPeer(peer.id),
         leading: Icon(Icons.devices_rounded, color: peer.online ? mint : subdued),
         title: Text(peer.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-        subtitle: Text('${peer.online ? tr(context, "Подключено") : tr(context, "Не в сети")}${peer.activeRelay ? tr(context, " · интернет") : ''}', style: TextStyle(color: subdued)),
+        subtitle: Text(_route(peer), style: TextStyle(color: peer.online ? successColor(context) : subdued)),
         trailing: PopupMenuButton<String>(onSelected: (value) {
           if (value == 'files') unawaited(_browseFiles(target: peer));
           if (value == 'forget') unawaited(_forget(peer));
@@ -942,41 +1034,17 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
 
   Widget _clipboard() => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
     SwitchListTile(contentPadding: EdgeInsets.zero, title: Text(tr(context, 'Отправлять изменения')),
-      subtitle: Text(c.isAndroid ? tr(context, 'Пока приложение открыто') : tr(context, 'Автоматически')),
+      subtitle: Text(c.isAndroid ? tr(context, 'Пока приложение открыто') :
+        tr(context, 'Работает и в трее. При обрыве связи повторяем отправку последней копии в течение минуты.')),
       value: c.autoClipboard, onChanged: (value) => c.run(() => c.setSettings(automatic: value))),
     SwitchListTile(contentPadding: EdgeInsets.zero, title: Text(tr(context, 'Принимать в буфер')),
       value: c.receiveClipboard, onChanged: (value) => c.run(() => c.setSettings(clipboardReceiving: value))),
   ]);
 
-  Widget _history({bool receivedOnly = false}) {
-    final items = c.activities.where((item) => receivedOnly ? item.path != null && item.kind != 'upload' : item.kind != null || item.path != null).take(12).toList();
-    final errors = c.activities.where((item) => item.error && item.kind == null).take(2);
-    return _panel(Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      SectionHeading(tr(context, 'Последние передачи')),
-      if (items.isEmpty) Padding(padding: const EdgeInsets.symmetric(vertical: 24), child: Column(children: [
-        Icon(receivedOnly ? Icons.inbox_outlined : Icons.swap_horiz_rounded, size: 40, color: subdued), const SizedBox(height: 12),
-        Text(tr(context, receivedOnly ? 'Пока нет полученных файлов' : 'Здесь появятся результаты передачи'), style: TextStyle(color: subdued)),
-      ])),
-      for (final activity in items) Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: InkWell(onTap: () => _showActivity(activity), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        if (activity.thumbnailPath != null || activity.path != null) MediaThumbnail(path: activity.thumbnailPath ?? activity.path!, name: activity.name ?? activity.path!)
-        else Icon(activity.error ? Icons.error_outline_rounded : Icons.check_circle_outline_rounded, color: activity.error ? Theme.of(context).colorScheme.error : successColor(context)),
-        const SizedBox(width: 12), Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(activity.name ?? activity.title, maxLines: 2, overflow: TextOverflow.ellipsis),
-          Text(activity.detail, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(color: subdued, fontSize: 12)), const SizedBox(height: 4),
-          Text(activity.title, style: TextStyle(color: activity.error ? Theme.of(context).colorScheme.error : successColor(context), fontSize: 12)),
-        ])),
-        if (activity.path != null) IconButton(icon: const Icon(Icons.open_in_new_rounded), tooltip: tr(context, 'Открыть файл'), onPressed: () => c.run(() async {
-          if (activity.path!.startsWith('content://')) { await c.platformChannel.invokeMethod<void>('openReceivedFile', {'location': activity.path}); return; }
-          final result = await OpenFilex.open(activity.path!);
-          if (result.type != ResultType.done) throw FileSystemException(result.message);
-        })) else if (activity.time case final time?)
-          Text('${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}',
-            style: TextStyle(color: subdued, fontSize: 12)),
-      ]))),
-      if (!receivedOnly) for (final activity in errors) ListTile(contentPadding: EdgeInsets.zero, onTap: () => _showActivity(activity),
-        leading: Icon(Icons.error_outline_rounded, color: Theme.of(context).colorScheme.error), title: Text(activity.title), subtitle: Text(activity.detail.split(tr(context, "\n\nПодробности:")).first)),
-    ]));
-  }
+  Widget _history({bool receivedOnly = false}) => _panel(TransferHistory(
+    key: ValueKey(receivedOnly), activities: c.activities, receivedOnly: receivedOnly,
+    onDetails: _showActivity, onOpen: _openFile, onReveal: (item) => _openFile(item, folder: true),
+  ));
 
   Future<void> _dropFiles(List<String> paths) async {
     final failure = tr(context, 'Не получилось');
@@ -984,11 +1052,27 @@ class _BridgeHomeState extends State<BridgeHome> with WidgetsBindingObserver {
     catch (error) { c.record(Activity(failure, '$error', error: true)); }
   }
 
-  Widget _dropZone() {
-    final content = Container(key: const ValueKey('file-drop-zone'), width: double.infinity, padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
-      decoration: BoxDecoration(color: mint.withValues(alpha: _dropping ? .12 : .025), borderRadius: BorderRadius.circular(12)),
-      child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [Icon(Icons.upload_file_outlined, color: mint), const SizedBox(width: 12),
-        Flexible(child: Text(_dropping ? tr(context, 'Отпустите, чтобы добавить') : tr(context, 'Перетащите сюда файлы или папки'), textAlign: TextAlign.center))]));
+  Widget _dropZone(bool disabled) {
+    final choose = c.selection.items.isEmpty ? FilledButton.icon(onPressed: disabled ? null : _sendFiles,
+      icon: const Icon(Icons.note_add_outlined), label: Text(tr(context, 'Выбрать файлы')))
+      : OutlinedButton.icon(onPressed: disabled ? null : _sendFiles,
+          icon: const Icon(Icons.add_rounded), label: Text(tr(context, 'Выбрать файлы')));
+    final folder = OutlinedButton.icon(onPressed: disabled ? null : _selectFolder,
+      icon: const Icon(Icons.create_new_folder_outlined), label: Text(tr(context, 'Добавить папку')));
+    final message = Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+      Icon(Icons.file_upload_outlined, color: mint), const SizedBox(width: 10),
+      Flexible(child: Text(_dropping ? tr(context, 'Отпустите, чтобы добавить') :
+        tr(context, 'Перетащите сюда файлы или папки'), style: TextStyle(color: subdued))),
+    ]);
+    final content = AnimatedContainer(key: const ValueKey('file-drop-zone'), duration: const Duration(milliseconds: 150),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
+      decoration: BoxDecoration(color: mint.withValues(alpha: _dropping ? .13 : .035), borderRadius: BorderRadius.circular(12)),
+      child: LayoutBuilder(builder: (context, constraints) {
+        if (constraints.maxWidth < 740 || MediaQuery.textScalerOf(context).scale(14) > 17) {
+          return Column(children: [message, const SizedBox(height: 14), ActionRow(children: [choose, folder])]);
+        }
+        return Row(children: [Expanded(child: message), const SizedBox(width: 14), choose, const SizedBox(width: 10), folder]);
+      }));
     return DropTarget(onDragEntered: (_) => setState(() => _dropping = true), onDragExited: (_) => setState(() => _dropping = false),
       onDragDone: (detail) { setState(() => _dropping = false); unawaited(_dropFiles(detail.files.map((file) => file.path).toList())); },
       child: CustomPaint(foregroundPainter: _DropBorder(mint.withValues(alpha: _dropping ? 1 : .4)), child: content));

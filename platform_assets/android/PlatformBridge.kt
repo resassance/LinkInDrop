@@ -10,6 +10,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
 import android.provider.OpenableColumns
+import android.provider.DocumentsContract
 import android.provider.Settings
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -42,14 +43,22 @@ class PlatformBridge(private val context: Context, engine: FlutterEngine) {
                     "localNetworkStatus" -> result.success(localNetwork.status())
                     "openReceivedFolder" -> {
                         val tree = call.argument<String>("tree")
-                        val uri = if (tree == null) android.provider.DocumentsContract.buildRootUri("${context.packageName}.received", "received") else android.provider.DocumentsContract.buildDocumentUriUsingTree(Uri.parse(tree), android.provider.DocumentsContract.getTreeDocumentId(Uri.parse(tree)))
-                        val type = if (tree == null) android.provider.DocumentsContract.Root.MIME_TYPE_ITEM else android.provider.DocumentsContract.Document.MIME_TYPE_DIR
-                        val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, type).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        try { context.startActivity(intent) }
-                        catch (_: android.content.ActivityNotFoundException) {
-                            context.startActivity(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE).putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, if (tree == null) android.provider.DocumentsContract.buildDocumentUri("${context.packageName}.received", "received") else uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                        }
+                        val uri = if (tree == null) DocumentsContract.buildRootUri("${context.packageName}.received", "received")
+                            else DocumentsContract.buildDocumentUriUsingTree(Uri.parse(tree), DocumentsContract.getTreeDocumentId(Uri.parse(tree)))
+                        showFolder(uri, tree == null)
                         result.success(null)
+                    }
+                    "showReceivedInFolder" -> worker.execute {
+                        try {
+                            val folder = received.parentFor(call)
+                            main.post {
+                                try { showFolder(folder); result.success(null) }
+                                catch (_: Exception) { result.error("folder", null, null) }
+                            }
+                        } catch (error: Exception) {
+                            val code = if (error is SecurityException) "folderAccess" else "fileMissing"
+                            main.post { result.error(code, null, null) }
+                        }
                     }
                     "setLanguage" -> {
                         val language = call.argument<String>("language") ?: "system"
@@ -119,6 +128,16 @@ class PlatformBridge(private val context: Context, engine: FlutterEngine) {
                     else -> result.notImplemented()
                 }
             } catch (error: Exception) { result.error("system", error.message, null) }
+        }
+    }
+    private fun showFolder(uri: Uri, root: Boolean = false) {
+        val type = if (root) DocumentsContract.Root.MIME_TYPE_ITEM else DocumentsContract.Document.MIME_TYPE_DIR
+        val flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION
+        try { context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, type).addFlags(flags)) }
+        catch (_: android.content.ActivityNotFoundException) {
+            val initial = if (root) DocumentsContract.buildDocumentUri("${context.packageName}.received", "received") else uri
+            context.startActivity(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
+                .putExtra(DocumentsContract.EXTRA_INITIAL_URI, initial).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
     }
     private fun openAndroidUpdate(path: String, result: MethodChannel.Result) {

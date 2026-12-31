@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:linkindrop/core/controller.dart';
+import 'package:linkindrop/core/desktop_shell.dart';
+import 'package:linkindrop/core/models.dart';
 import 'package:linkindrop/core/node.dart';
 import 'package:linkindrop/core/receive_storage.dart';
 import 'package:linkindrop/core/received_categories.dart';
@@ -53,6 +55,7 @@ void main() {
       expect(await storage.verify('peer', storage.key('peer', 'one'), digest), isTrue);
       final second = await storage.deliver('peer', 'two', await source('two'), 'one.jpg', digest);
       expect(second['location'], '${destination.path}/Фото/one (1).jpg');
+      expect(second['name'], 'one (1).jpg');
       storage.conflict = 'skip';
       expect((await storage.deliver('peer', 'three', await source('three'), 'one.jpg', digest))['skipped'], isTrue);
       final nested = await storage.deliver('peer', 'folder', await source('folder'), 'Holiday/one.jpg', digest);
@@ -63,9 +66,43 @@ void main() {
       expect(plain['location'], '${destination.path}/two.jpg');
       final loaded = ReceiveStorage(private, inbox);
       await loaded.load();
+      final row = Activity.received(loaded.receipts[storage.key('peer', 'two')]!, 'Phone');
+      expect(row.isReceivedFile, isTrue);
+      expect(row.name, 'one (1).jpg');
+      expect(row.time?.toUtc().toIso8601String(), second['receivedAt']);
+      expect(row.path, second['location']);
       expect(await loaded.verify('peer', storage.key('peer', 'one'), digest), isTrue);
     } finally { await root.delete(recursive: true); }
   });
+
+  test('Linux requests the exact item and falls back to its actual parent', () async {
+    final root = await Directory.systemTemp.createTemp('lid-reveal-');
+    addTearDown(() => root.delete(recursive: true));
+    final folder = await Directory('${root.path}/Мои фото/2026').create(recursive: true);
+    final file = await File("${folder.path}/Снимок 'Ж' #1 (2).jpg").create();
+    final calls = <(String, List<String>)>[];
+    var dbus = 0;
+    Future<ProcessResult> run(String program, List<String> arguments) async {
+      calls.add((program, arguments));
+      if (program == 'gdbus' && dbus < 0) throw ProcessException(program, arguments);
+      return ProcessResult(1, program == 'gdbus' ? dbus : 0, '', '');
+    }
+    await DesktopShell.revealFile(file.path, run: run);
+    expect(calls.single.$1, 'gdbus');
+    expect(calls.single.$2, contains('org.freedesktop.FileManager1.ShowItems'));
+    expect(jsonDecode(calls.single.$2.reversed.elementAt(1)), [file.uri.toString()]);
+    for (final code in [1, -1]) {
+      dbus = code;
+      calls.clear();
+      await DesktopShell.revealFile(file.path, run: run);
+      expect(calls.last.$1, 'xdg-open');
+      expect(calls.last.$2, [folder.path]);
+    }
+    calls.clear();
+    await file.delete();
+    await expectLater(DesktopShell.revealFile(file.path, run: run), throwsA(isA<FileSystemException>()));
+    expect(calls, isEmpty);
+  }, skip: !Platform.isLinux);
 
   test('Android folder opener and explicit direct Wi-Fi preference use the platform bridge', () async {
     final root = await Directory.systemTemp.createTemp('linkindrop-android-network-');
@@ -93,6 +130,18 @@ void main() {
       controller.receiveDestination = 'content://test/tree/received';
       await controller.openReceivedFolder();
       expect((calls.last.arguments as Map)['tree'], controller.receiveDestination);
+      final entry = Activity.received({
+        'name': 'deck.pdf', 'relative': 'Docs/deck.pdf',
+        'location': 'content://test/tree/original/document/89',
+        'parent': 'content://test/tree/original/document/18',
+      }, 'Phone');
+      await controller.revealReceivedFile(entry);
+      expect(calls.last.method, 'showReceivedInFolder');
+      expect(calls.last.arguments, {
+        'location': entry.path, 'parent': entry.parentUri, 'relative': 'Docs/deck.pdf',
+      });
+      await controller.revealReceivedFile(Activity('received', '', path: '/app/inbox/Фото/a.jpg'));
+      expect(calls.last.arguments, {'location': '/app/inbox/Фото/a.jpg'});
     } finally { controller.dispose(); messenger.setMockMethodCallHandler(channel, null); await root.delete(recursive: true); }
   });
 

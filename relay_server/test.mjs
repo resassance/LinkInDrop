@@ -53,3 +53,37 @@ test('unknown rooms, malformed tokens and duplicate hosts are rejected', async (
     host.terminate();
   } finally { await relay.close(); }
 });
+
+test('a host can publish private routes and revoke them without losing its room', { timeout: 10000 }, async t => {
+  const relay = createRelay();
+  t.after(() => relay.close());
+  const base = 'ws://127.0.0.1:' + await relay.listen(0);
+  const token = () => crypto.randomBytes(32).toString('base64url');
+  const room = token(), alias = token(), other = token();
+  const owner = connect(base, 'host', other);
+  await once(owner, 'open');
+  const host = new WebSocket(base + '/host?room=' + room + '&routes=1');
+  const read = async () => JSON.parse((await once(host, 'message'))[0].toString());
+  try {
+    assert.equal((await read()).type, 'routes');
+    host.send(JSON.stringify({ type: 'routes', rooms: [alias, other] }));
+    assert.equal((await read()).count, 1);
+    const opened = read();
+    const client = connect(base, 'join', alias);
+    await once(client, 'open');
+    const {id, type} = await opened;
+    assert.equal(type, 'open');
+    const accepted = connect(base, 'accept', room, id);
+    await once(accepted, 'open');
+    const forward = once(accepted, 'message');
+    client.send(Buffer.from('ok'));
+    assert.equal((await forward)[0].toString(), 'ok');
+    client.terminate();
+    accepted.terminate();
+    host.send(JSON.stringify({ type: 'routes', rooms: [] }));
+    assert.equal((await read()).count, 0);
+    assert.match((await once(connect(base, 'join', alias), 'error'))[0].message, /503/);
+    assert.match((await once(connect(base, 'host', other), 'error'))[0].message, /409/);
+    assert.match((await once(connect(base, 'host', room), 'error'))[0].message, /409/);
+  } finally { owner.terminate(); host.terminate(); }
+});

@@ -8,7 +8,8 @@ import 'package:linkindrop/core/connection_error.dart';
 import 'package:linkindrop/core/node.dart';
 import 'package:linkindrop/core/shared_folders.dart';
 
-import 'support/relay_server.dart';
+import 'package:linkindrop/core/relay_transport.dart';
+import 'package:linkindrop/core/local_relay.dart';
 
 void main() {
   late String url;
@@ -25,10 +26,10 @@ void main() {
         .transform(const LineSplitter()).first;
       url = 'ws://127.0.0.1:${int.parse(line.split(' ').last)}';
     } else {
-      final fixture = RelayServer();
+      final fixture = LocalRelay();
       addTearDown(fixture.close);
-      await fixture.start(port: 0);
-      url = 'ws://127.0.0.1:${fixture.port}';
+      await fixture.start();
+      url = 'ws://127.0.0.1:${fixture.port}/${fixture.key}';
     }
   });
 
@@ -42,13 +43,20 @@ void main() {
     final source = make('source'); final client = make('client');
     try {
       await source.start(); await client.start();
-      await source.configureRelay(url); await client.configureRelay(url);
+      await source.configureRelay(url);
       final original = source.invite('127.0.0.1');
       final invite = PairInvite(id: original.id, name: original.name, host: '127.0.0.1', port: 1,
         fingerprint: original.fingerprint, secret: original.secret, expiresAt: original.expiresAt,
         relayUrl: original.relayUrl, relayRoom: original.relayRoom);
       expect(PairInvite.parse(invite.encode()).relayUrl, url);
+      final unavailable = PairInvite(id: invite.id, name: invite.name, host: invite.host, port: 1,
+        fingerprint: invite.fingerprint, secret: invite.secret, expiresAt: invite.expiresAt,
+        relayUrl: 'ws://127.0.0.1:1', relayRoom: invite.relayRoom);
+      await expectLater(client.probeInvite(unavailable), throwsA(isA<ConnectionFailure>()
+        .having((e) => e.kind, 'kind', ConnectionFailureKind.bridge)
+        .having((e) => e.details, 'details', isNot(contains(invite.relayRoom!)))));
       await client.pair(invite);
+      expect(client.relayUrl, url);
       final peer = client.peers.values.single;
       peer.host = '127.0.0.1'; peer.port = 1; peer.additionalHosts = [];
       await client.sendClipboard(ClipboardPayload(id: randomToken(16), type: 'text',
@@ -72,6 +80,127 @@ void main() {
       await root.delete(recursive: true);
     }
   }, timeout: const Timeout(Duration(minutes: 2)));
+
+  for (final desktop in [false, true]) {
+    test('separated LAN peers reconnect without a new invite, desktop bridge: $desktop', () async {
+      final root = await Directory.systemTemp.createTemp('lid-separate-');
+      final local = LocalRelay();
+      if (desktop) {
+        await local.start();
+        url = 'ws://127.0.0.1:${local.port}/${local.key}';
+        await expectLater(WebSocket.connect('ws://127.0.0.1:${local.port}/host?room=${randomToken()}'),
+          throwsA(isA<WebSocketException>()));
+      }
+      var approvals = 0;
+      BridgeNode make(String name) => BridgeNode(directory: Directory('${root.path}/$name'),
+        name: name, preferredPort: 0, discoveryEnabled: false, onPairRequest: (_) async { approvals++; return true; },
+        onClipboard: (_) async {}, onActivity: (_) {}, onChanged: () {})..fileSharingEnabled = true;
+      final a = make('a'), b = make('b');
+      addTearDown(() async {
+        await a.stop();
+        await b.stop();
+        await local.close();
+        await root.delete(recursive: true);
+      });
+      await a.start();
+      await b.start();
+      await a.pair(b.invite('127.0.0.1'));
+      final remote = a.peers.values.single, other = b.peers.values.single;
+      for (final peer in [remote, other]) {
+        peer.host = '127.0.0.1';
+        peer.port = 1;
+        peer.additionalHosts = [];
+        peer.clipboardEnabled = false;
+      }
+      await Future.wait([a.configureRelay(url), b.configureRelay(url)]);
+      expect(remote.relayRoom, isNull);
+      expect(other.relayRoom, isNull);
+      await a.listFiles(remote);
+      expect(remote.relayRoom, b.relayRoom);
+      expect(other.relayRoom, a.relayRoom);
+      expect(remote.activeRelay, isTrue);
+      final file = await File('${root.path}/test.txt').writeAsString('through the bridge');
+      await b.sendFile(other, file.path);
+      expect(other.activeRelay, isTrue);
+      expect((await a.inbox.list().where((e) => e is File).cast<File>().first).readAsStringSync(), 'through the bridge');
+      expect(approvals, 1);
+      expect(remote.clipboardEnabled, isFalse);
+      remote.port = b.port;
+      await a.listFiles(remote);
+      expect(remote.activeRelay, isFalse);
+      remote.port = 1;
+      await a.configureRelay(null);
+      await expectLater(a.listFiles(remote), throwsA(isA<SocketException>()));
+      expect(a.relayHost, isNull);
+      expect(remote.activeRelay, isFalse);
+    }, timeout: const Timeout(Duration(minutes: 1)));
+  }
+
+  test('server input accepts a domain or HTTPS link and rejects unsafe URLs', () {
+    expect(normalizeRelayUrl('  Demo.Example.org/ '), 'wss://demo.example.org');
+    expect(normalizeRelayUrl('https://example.org:8443'), 'wss://example.org:8443');
+    expect(sameRelay('wss://example.org:443/', 'wss://example.org'), isTrue);
+    for (final address in ['ws://example.org', 'http://demo.org', 'https://user@example.org',
+        'https://demo.org/?room=x', 'wss://#{bad}', 'wss://bad name', 'wss://server:65536',
+        'wss://example.org/path', 'https://demo.org/a/..', 'ws://127.0.0.1:0']) {
+      expect(() => normalizeRelayUrl(address), throwsFormatException, reason: address);
+    }
+  });
+
+  test('an invitation updates a trusted route without replacing device permissions', () async {
+    final root = await Directory.systemTemp.createTemp('lid-known-');
+    var approvals = 0;
+    BridgeNode make(String name) => BridgeNode(directory: Directory('${root.path}/$name'),
+      name: name, preferredPort: 0, discoveryEnabled: false,
+      onPairRequest: (_) async { approvals++; return true; },
+      onClipboard: (_) async {}, onActivity: (_) {}, onChanged: () {});
+    final a = make('a'), b = make('b');
+    addTearDown(() async {
+      await a.stop();
+      await b.stop();
+      await root.delete(recursive: true);
+    });
+    await a.start();
+    await b.start();
+    await a.pair(b.invite('127.0.0.1'));
+    final peer = a.peers.values.single..clipboardEnabled = false;
+    final other = b.peers.values.single..incomingFilesEnabled = false;
+    await b.configureRelay(url);
+    await b.checkPeers();
+    expect(peer.relayOffer, url);
+    expect(a.relayUrl, isNull);
+    expect(peer.relayUrl, isNull);
+    await a.pair(b.invite('127.0.0.1'));
+    expect(a.relayUrl, url);
+    expect(peer.relayRoom, b.relayRoom);
+    expect(other.relayRoom, a.relayRoom);
+    expect(a.peers.values.single, same(peer));
+    expect(b.peers.values.single, same(other));
+    expect(peer.clipboardEnabled, isFalse);
+    expect(other.incomingFilesEnabled, isFalse);
+    expect(approvals, 1);
+  }, timeout: const Timeout(Duration(minutes: 1)));
+
+  test('a declined internet invitation leaves local settings untouched', () async {
+    final root = await Directory.systemTemp.createTemp('lid-declined-');
+    BridgeNode make(String name) => BridgeNode(directory: Directory('${root.path}/$name'),
+      name: name, preferredPort: 0, discoveryEnabled: false, onPairRequest: (_) async => false,
+      onClipboard: (_) async {}, onActivity: (_) {}, onChanged: () {});
+    final a = make('a'), b = make('b');
+    addTearDown(() async {
+      await a.stop();
+      await b.stop();
+      await root.delete(recursive: true);
+    });
+    await a.start();
+    await b.start();
+    await b.configureRelay(url);
+    await expectLater(a.pair(b.invite('127.0.0.1')), throwsA(isA<ConnectionFailure>()
+        .having((e) => e.kind, 'kind', ConnectionFailureKind.rejected)));
+    expect(a.relayUrl, isNull);
+    expect(a.relayHost, isNull);
+    expect(a.peers, isEmpty);
+  }, timeout: const Timeout(Duration(minutes: 1)));
 
   test('LAN-paired devices exchange relay routes and upload in both directions', () async {
     final root = await Directory.systemTemp.createTemp('linkindrop-relay-upgrade-');

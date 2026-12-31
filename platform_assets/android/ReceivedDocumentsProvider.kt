@@ -25,6 +25,20 @@ class ReceivedDocumentsProvider : DocumentsProvider() {
         return file
     }
     private fun id(file: File): String = if (file == root) "received" else "received:" + file.relativeTo(root).path.replace(File.separatorChar, '/')
+    @android.annotation.TargetApi(26)
+    override fun findDocumentPath(parentDocumentId: String?, childDocumentId: String): DocumentsContract.Path {
+        val parent = resolve(parentDocumentId ?: "received")
+        var current = resolve(childDocumentId)
+        val path = mutableListOf<String>()
+        while (current != parent) {
+            if (current == root) throw FileNotFoundException()
+            path.add(id(current))
+            current = current.parentFile ?: throw FileNotFoundException()
+        }
+        path.add(id(parent))
+        return DocumentsContract.Path(if (parentDocumentId == null) "received" else null, path.asReversed())
+    }
+
     private fun mime(file: File): String = if (file.isDirectory) DocumentsContract.Document.MIME_TYPE_DIR else MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
     private fun row(cursor: MatrixCursor, file: File) {
         val values = mapOf<String, Any>(DocumentsContract.Document.COLUMN_DOCUMENT_ID to id(file),

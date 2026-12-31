@@ -1,13 +1,16 @@
-# LinkInDrop 1.0.2
+# LinkInDrop 1.0.3
 
-- **Windows x64:** появился установщик для текущего пользователя. ZIP также доступен.
-- **Linux x64:** появился AppImage с обновлением из приложения. TAR.GZ также доступен.
-- **Android:** LinkInDrop скачивает новый APK и передаёт его системному установщику. Android попросит подтвердить установку.
-- Проверка обновлений доступна при запуске и в настройках. Установка ждёт завершения текущих передач.
-- Недавние отправки сохраняются после перезапуска. Записи из прежних версий восстанавливаются, если соответствующие передачи ещё есть в очереди.
+- **Связь через интернет без своего сервера.** На компьютере откройте **«Устройства» → «Связь через интернет» → «Запустить и показать QR»**. Отсканируйте код на телефоне в течение пяти минут. Оставьте LinkInDrop запущенным на компьютере. После перезапуска временного моста адрес меняется.
+- **Автоматическое подключение.** Если прямая связь недоступна, LinkInDrop использует настроенный мост. Рядом с устройством видны текущий маршрут и задержка.
+- **Работа в трее.** На Windows и Linux можно включить автозапуск со скрытым окном. Исправлены пропуски при копировании из трея и после очистки буфера. Если связь прервалась, приложение до минуты повторяет отправку последнего скопированного текста.
+- **Полученные файлы.** На главной можно отфильтровать передачи и нажать **«Показать в папке»** или **«В папку»** рядом с файлом. В разделе «Полученные» появился поиск по имени файла и отправителю.
 
-**Переход с 1.0.1.** Закройте LinkInDrop через трей. На Windows запустите Setup, на Linux распаковывать AppImage не требуется — разрешите его выполнение и запустите файл. Используйте ту же учётную запись. На Android установите APK поверх предыдущей версии. Для будущих обновлений в LinkInDrop откройте **«Настройки» → «Проверить обновления»**.
+**Обновление с 1.0.2.** На обоих устройствах откройте **«Настройки» → «Проверить обновления»**. На Android подтвердите установку APK поверх прежней версии. Для первой установки на Windows скачайте Setup, на Linux разрешите выполнение AppImage. Архивы ZIP и TAR.GZ также доступны.
 
 ---
 
-This release adds a Windows installer, an updateable Linux AppImage and Android APK updates through the system installer. Completed outgoing transfers now survive restarts. The Windows ZIP and Linux TAR.GZ remain available.
+**Internet bridge.** On Windows or Linux, start a temporary bridge under **Devices** and scan the QR code on your phone within five minutes. Keep LinkInDrop running on the computer. Restarting the bridge changes its address. LinkInDrop automatically switches between direct and relay connections.
+
+**Tray and transfers.** Windows and Linux can start in the tray. Clipboard sync handles a hidden window, an empty clipboard and short disconnections. Filter recent transfers, reveal a received file in its folder from Home or search by filename and sender.
+
+**Upgrading from 1.0.2.** Choose **Settings → Check for updates** on both devices. Windows Setup, Linux AppImage, Android APK and the portable archives are available below.

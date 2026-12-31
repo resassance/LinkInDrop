@@ -7,7 +7,8 @@ ThemeData linkInDropTheme(Brightness brightness) => brightness == Brightness.dar
 
 ThemeData _createTheme(Brightness brightness) {
   final dark = brightness == Brightness.dark;
-  final base = ThemeData(useMaterial3: true, brightness: brightness);
+  final base = ThemeData(useMaterial3: true, brightness: brightness,
+    fontFamilyFallback: const ['Roboto', 'Arial', 'DejaVu Sans']);
   final colors = ColorScheme.fromSeed(seedColor: const Color(0xff2457ff), brightness: brightness).copyWith(
     primary: Color(dark ? 0xff7299ff : 0xff2457ff),
     onPrimary: Color(dark ? 0xff08152f : 0xffffffff),

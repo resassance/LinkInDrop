@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.3
+
+- Start a temporary internet bridge from Windows or Linux and pair a second device by QR code. A self-hosted relay is still available for a permanent address.
+- Switch between direct and relay connections automatically and show the active route next to each device.
+- Start in the tray on Windows and Linux and keep clipboard sync running with the window hidden. Retry the latest copy after a brief disconnect.
+- Filter recent transfers, search received files by name or sender and show a file in its folder from the home screen.
+
 ## 1.0.2
 
 - Add a per-user Windows installer and a Linux AppImage alongside the existing archives.

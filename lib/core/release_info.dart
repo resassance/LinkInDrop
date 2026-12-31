@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/services.dart';
 
-const appVersion = '1.0.2';
+const appVersion = '1.0.3';
 
 enum UpdatePlatform {
   windows('windows-x64-setup.exe'),
